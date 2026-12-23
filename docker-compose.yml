@@ -26,6 +26,15 @@ services:
     restart: unless-stopped
     env_file:
       - ./api/.env
+    # 建站索引要读的文章目录。宿主机 /opt/taozhiyy-content 里放
+    # blog/source/_posts 和 build/content/articles（从有文章的分支拉），
+    # 容器内挂到 /srv/content，ACG_CONTENT_ROOT 指过去。environment 优先于
+    # env_file，api/.env 里的 ACG_CONTENT_ROOT 留空也不会盖掉这个值。
+    environment:
+      ACG_CONTENT_ROOT: /srv/content
+    volumes:
+      - /opt/taozhiyy-content/blog/source/_posts:/srv/content/blog/source/_posts:ro
+      - /opt/taozhiyy-content/build/content/articles:/srv/content/build/content/articles:ro
     # 不映射宿主机端口，只在 Docker 内部网络里给 web 服务反代用。
     expose:
       - "8080"

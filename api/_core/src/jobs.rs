@@ -254,9 +254,13 @@ fn content_root(configured: &str) -> Result<PathBuf, JobError> {
             )))
         };
     }
-    for candidate in [PathBuf::from("."), PathBuf::from("..")] {
-        if candidate.join("blog/source/_posts").is_dir() {
-            return Ok(candidate);
+    // 没配就从当前目录逐级向上找第一个含 `blog/source/_posts` 的目录。
+    // 以前只看 `.` 和 `..`，`cd api/_core && cargo run` 这种嵌套启动必现找不到。
+    let start = std::env::current_dir()
+        .map_err(|error| JobError::Content(format!("读取当前目录失败: {error}")))?;
+    for ancestor in start.ancestors() {
+        if ancestor.join("blog/source/_posts").is_dir() {
+            return Ok(ancestor.to_path_buf());
         }
     }
     Err(JobError::Content(

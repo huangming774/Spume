@@ -84,7 +84,27 @@ TLS_CERT_DIR=./deploy/docker/certs docker compose up -d --build
    sudo $EDITOR api/.env   # 填 DATABASE_URL、SESSION_SECRET、API 密钥等
    ```
 
-4. TLS 证书。推荐用宿主机上的 certbot 签发（续期也在宿主机做，不影响容器）：
+4. 准备建站索引要读的内容目录。`api` 容器按 `docker-compose.yml` 里的
+   `ACG_CONTENT_ROOT=/srv/content` 读 `blog/source/_posts` 和
+   `build/content/articles`，这两个目录从宿主机 `/opt/taozhiyy-content` 只读挂进
+   容器（`api/.env` 里不用再配 `ACG_CONTENT_ROOT`，compose 的 `environment` 优先）。
+   文章不在 `main` 上时要指定有文章的分支：
+
+   ```bash
+   sudo git clone --depth 1 -b <有文章的分支> https://github.com/huangming774/Spume.git /opt/taozhiyy-content
+   ```
+
+   目录不存在时 Docker 会自动建一个空目录，索引能通过目录检查但写入 0 篇，所以
+   启动后先确认容器里看得到文章：
+
+   ```bash
+   sudo docker compose exec api ls /srv/content/blog/source/_posts | head
+   ```
+
+   文章更新后先 `sudo git -C /opt/taozhiyy-content pull`，再触发
+   `POST /api/internal/reindex` 重建索引。
+
+5. TLS 证书。推荐用宿主机上的 certbot 签发（续期也在宿主机做，不影响容器）：
 
    ```bash
    # 首次签发（nginx 容器还没跑起来时，用 standalone 模式）
@@ -99,7 +119,7 @@ TLS_CERT_DIR=./deploy/docker/certs docker compose up -d --build
    把续期命令加进宿主机 crontab（certbot 自带的 `certbot.timer` 一般已经够用，
    只需要确保 `--deploy-hook` 里的 reload 命令对得上）。
 
-5. 首次启动：
+6. 首次启动：
 
    ```bash
    cd /opt/taozhiyy
@@ -107,7 +127,7 @@ TLS_CERT_DIR=./deploy/docker/certs docker compose up -d --build
    sudo docker compose up -d
    ```
 
-6. 安装定时拉取部署（替代旧的 `taozhiyy-pull-deploy.timer`）：
+7. 安装定时拉取部署（替代旧的 `taozhiyy-pull-deploy.timer`）：
 
    ```bash
    sudo install -m 0755 deploy/docker/pull-deploy.sh /usr/local/sbin/taozhiyy-docker-deploy.sh
@@ -179,7 +199,7 @@ nginx + `/opt/acg-api/acg-api`（Go 二进制）+ systemd `acg-api.service`。�
    ```
 
 6. 确认 `https://www.miku.coffee/api/v1/health` 返回 `"status":"ok"`，页面正常后，
-   安装并启用新的 `taozhiyy-docker-deploy.timer`（见「一次性初始化」第 6 步）。
+   安装并启用新的 `taozhiyy-docker-deploy.timer`（见「一次性初始化」第 7 步）。
 
 ## 常见排障
 

@@ -58,7 +58,7 @@ pub struct Config {
     pub smtp_user: String,
     pub smtp_pass: String,
     pub smtp_from: String,
-    /// 仓库根目录。空字符串时从当前目录或上一级寻找 `blog/source/_posts`。
+    /// 仓库根目录。空字符串时从当前目录逐级向上寻找 `blog/source/_posts`。
     pub content_root: String,
     /// 主留言区是否接受新留言。友链分区不受这个开关影响。
     pub guestbook_main_posts: bool,
