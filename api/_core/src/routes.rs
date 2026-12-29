@@ -357,7 +357,8 @@ pub(crate) async fn health_snapshot(state: &AppState) -> Value {
             None => false,
         }
     };
-    let db = tokio::time::timeout(Duration::from_secs(2), db_check)
+    // 新建跨区连接（TLS + Supavisor 鉴权）可能超过 2 秒，给足余量免得误报 down。
+    let db = tokio::time::timeout(Duration::from_secs(5), db_check)
         .await
         .unwrap_or_default();
     let redis_url = if state.cfg.redis_ready() {

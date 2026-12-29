@@ -45,6 +45,35 @@ use tracing::Instrument;
 pub use config::Config;
 use rate_limit::RateGate;
 
+/// 冷启动时的数据库准备：补表结构、播种站长号和默认列表。
+/// 每一步失败都只记日志，不影响连接池本身。
+async fn startup_tasks(pool: PgPool, cfg: Config) {
+    let pool = &pool;
+    let cfg = &cfg;
+    if let Err(error) = db::migrate(pool).await {
+        tracing::error!(%error, "db migration failed");
+    }
+    match account::ensure_owner(pool, &cfg.owner_email).await {
+        Ok(account::OwnerSeed::Created) => {
+            tracing::info!("owner account created");
+        }
+        Ok(account::OwnerSeed::PasswordMissing) => {
+            tracing::warn!(
+                "AUTH_OWNER_PASSWORD is missing or out of range; owner login is not seeded"
+            );
+        }
+        Ok(account::OwnerSeed::Ready) => {}
+        Err(error) => tracing::warn!(%error, "owner account was not seeded"),
+    }
+    match crate::feed::seed_defaults(pool).await {
+        Ok((true, _)) | Ok((_, true)) => {
+            tracing::info!("seeded empty bangumi or radar lists")
+        }
+        Ok((false, false)) => {}
+        Err(error) => tracing::warn!(%error, "default acg lists were not seeded"),
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub cfg: Config,
@@ -69,31 +98,15 @@ pub struct AppState {
 impl AppState {
     pub async fn connect(cfg: Config) -> Self {
         let db = if let Some(url) = cfg.database_url.clone() {
-            match db::connect(&url, cfg.timeouts.db_acquire, cfg.timeouts.db_statement).await {
+            match db::pool(&url, cfg.timeouts.db_acquire, cfg.timeouts.db_statement) {
                 Ok(pool) => {
-                    match account::ensure_owner(&pool, &cfg.owner_email).await {
-                        Ok(account::OwnerSeed::Created) => {
-                            tracing::info!("owner account created");
-                        }
-                        Ok(account::OwnerSeed::PasswordMissing) => {
-                            tracing::warn!(
-                                "AUTH_OWNER_PASSWORD is missing or out of range; owner login is not seeded"
-                            );
-                        }
-                        Ok(account::OwnerSeed::Ready) => {}
-                        Err(error) => tracing::warn!(%error, "owner account was not seeded"),
-                    }
-                    match crate::feed::seed_defaults(&pool).await {
-                        Ok((true, _)) | Ok((_, true)) => {
-                            tracing::info!("seeded empty bangumi or radar lists")
-                        }
-                        Ok((false, false)) => {}
-                        Err(error) => tracing::warn!(%error, "default acg lists were not seeded"),
-                    }
+                    // 连接池是懒的：启动任务放后台跑，不堵冷启动；失败只记日志，后续请求照常重连。
+                    // 迁移是 IF NOT EXISTS 幂等的，实例中途被回收下次冷启动会接着补。
+                    tokio::spawn(startup_tasks(pool.clone(), cfg.clone()));
                     Some(pool)
                 }
                 Err(error) => {
-                    tracing::error!(%error, "postgres connection failed");
+                    tracing::error!(%error, "DATABASE_URL is invalid");
                     None
                 }
             }
