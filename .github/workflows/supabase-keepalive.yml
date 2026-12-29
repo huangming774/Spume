@@ -1,0 +1,42 @@
+name: Supabase Keep-Alive
+
+on:
+  schedule:
+    # 每天 UTC 02:00（北京时间 10:00）运行一次，防止 Supabase 免费版因 7 天无活动自动暂停
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: supabase-keepalive
+  cancel-in-progress: false
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Ping API health endpoint (triggers SELECT 1)
+        run: |
+          set -euo pipefail
+          URL="https://www.miku.coffee/api/v1/health"
+          echo "Requesting $URL ..."
+          BODY="$(curl -fsS --max-time 20 "$URL")"
+          echo "Response: $BODY"
+          DB_STATUS="$(echo "$BODY" | jq -r '.db // empty')"
+          if [ "$DB_STATUS" != "up" ]; then
+            echo "::error::Database status is '$DB_STATUS' (expected 'up')"
+            exit 1
+          fi
+          echo "OK: db is up"
+
+      - name: Direct Postgres SELECT 1 (optional, when DATABASE_URL secret is set)
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        if: env.DATABASE_URL != ''
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client >/dev/null
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c "SELECT 1 AS keepalive;"
+          echo "OK: direct Postgres keep-alive succeeded"
