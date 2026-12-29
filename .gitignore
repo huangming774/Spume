@@ -34,6 +34,8 @@ blog/cos_upload.py
 build/cos_upload.py
 # 旧 Go 后端留在本地，不进入 Spume 仓库。
 acg-api/
+# 外部主题参考，只在本地看，不进入 Spume 仓库。
+Aemeath/
 .idea/
 /target/
 api/target/

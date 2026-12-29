@@ -23,6 +23,7 @@ const navLinks = [
   { label: "哔哩BILI", to: "/bili", end: true },
   { label: "文章", to: "/blog" },
   { label: "建站日志", to: "/build" },
+  { label: "统计", to: "/stats", end: true },
   { label: "星空馆", to: "/projects" },
   { label: "Friends", to: "/friends", end: true },
   { label: "你在哪里？", action: "where" },

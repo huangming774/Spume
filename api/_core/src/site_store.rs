@@ -105,6 +105,50 @@ pub async fn list(pool: &PgPool, kind: &str) -> Result<Vec<Entry>, StoreError> {
     rows_to_entries(rows)
 }
 
+/// 各栏目的篇数和字数。
+pub struct KindCensus {
+    /// 栏目名。
+    pub kind: String,
+    /// 篇数。
+    pub count: i64,
+    /// 正文字符数。
+    pub words: i64,
+}
+
+/// 全站内容规模。
+pub struct Census {
+    /// 各栏目统计。
+    pub kinds: Vec<KindCensus>,
+    /// 最早一条内容的时间。
+    pub first_at: Option<DateTime<Utc>>,
+    /// 最近一条内容的时间。
+    pub last_at: Option<DateTime<Utc>>,
+}
+
+/// 汇总 `site_entries`。库是空的时两个时间都是 `None`。
+pub async fn census(pool: &PgPool) -> Result<Census, StoreError> {
+    let rows = sqlx::query_as::<_, (String, i64, i64)>(
+        "SELECT kind, COUNT(*)::bigint, COALESCE(SUM(char_length(body)), 0)::bigint FROM site_entries GROUP BY kind ORDER BY kind",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|error| StoreError::Database(error.to_string()))?;
+    let span = sqlx::query_as::<_, (Option<DateTime<Utc>>, Option<DateTime<Utc>>)>(
+        "SELECT MIN(created_at), MAX(created_at) FROM site_entries",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(|error| StoreError::Database(error.to_string()))?;
+    Ok(Census {
+        kinds: rows
+            .into_iter()
+            .map(|(kind, count, words)| KindCensus { kind, count, words })
+            .collect(),
+        first_at: span.0,
+        last_at: span.1,
+    })
+}
+
 /// 跨栏目列出最近发布的内容。
 pub async fn list_recent(pool: &PgPool, limit: i64) -> Result<Vec<Entry>, StoreError> {
     let limit = limit.clamp(1, 40);

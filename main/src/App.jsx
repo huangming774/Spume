@@ -15,6 +15,7 @@ import AiGalleryPage from "./pages/AiGalleryPage";
 import AiImagePage from "./pages/AiImagePage";
 import AboutSitePage from "./pages/AboutSitePage";
 import AboutProjectPage from "./pages/AboutProjectPage";
+import SiteStatsPage from "./pages/SiteStatsPage";
 import {
   shouldExposeAppConsole,
   shouldOpenAppConsoleAtRoot,
@@ -72,6 +73,7 @@ function App() {
             <Route path="blog" element={<Suspense fallback={<SectionFallback />}><BlogIndexPage /></Suspense>} />
             <Route path="blog/*" element={<Suspense fallback={<SectionFallback />}><BlogPostPage /></Suspense>} />
             <Route path="about" element={<AboutSitePage />} />
+            <Route path="stats" element={<SiteStatsPage />} />
             <Route path="about/projects/:projectId" element={<AboutProjectPage />} />
             <Route path="login" element={<LoginPage />} />
           </Route>

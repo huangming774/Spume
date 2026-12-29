@@ -91,6 +91,7 @@ pub fn router(state: AppState) -> Router {
             "/api/owner/analytics",
             get(owner_analytics_get).put(owner_analytics_save),
         )
+        .route("/api/site/stats", get(site_stats))
         .route("/api/content", get(content_recent))
         .route("/api/content/{kind}", get(content_list))
         .route("/api/owner/status", get(owner_status))
@@ -4070,6 +4071,37 @@ async fn remove_entry(
         }
         Ok(false) => fail(StatusCode::NOT_FOUND, code, "没有这条内容"),
         Err(error) => content_error(error, code),
+    }
+}
+
+async fn site_stats(State(state): State<AppState>) -> Response {
+    let Some(pool) = state.db.as_ref() else {
+        return Json(json!({"kinds": [], "firstAt": null, "lastAt": null})).into_response();
+    };
+    match crate::site_store::census(pool).await {
+        Ok(census) => {
+            let kinds: Vec<Value> = census
+                .kinds
+                .iter()
+                .map(|item| {
+                    json!({
+                        "kind": item.kind,
+                        "count": item.count,
+                        "words": item.words,
+                    })
+                })
+                .collect();
+            let stamp = |value: Option<chrono::DateTime<chrono::Utc>>| {
+                value.map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+            };
+            Json(json!({
+                "kinds": kinds,
+                "firstAt": stamp(census.first_at),
+                "lastAt": stamp(census.last_at),
+            }))
+            .into_response()
+        }
+        Err(error) => content_error(error, "CONTENT_READ_FAILED"),
     }
 }
 
