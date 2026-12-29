@@ -259,19 +259,30 @@ struct SessionUser {
 }
 
 async fn session_user(state: &AppState, headers: &HeaderMap) -> Option<SessionUser> {
-    let pool = state.db.as_ref()?;
-    let token = session_token(headers)?;
-    sqlx::query_as::<_, (i64, String, String, String, bool, bool, DateTime<Utc>)>(
+    session_lookup(state, headers).await.ok().flatten()
+}
+
+/// 区分“确实没登录”(Ok(None)) 和“查库失败/超时”(Err)。
+/// 查库失败不能当成未登录，否则数据库冷启动一抖，前端就把用户踢出去。
+async fn session_lookup(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Option<SessionUser>, sqlx::Error> {
+    let Some(pool) = state.db.as_ref() else {
+        return Ok(None);
+    };
+    let Some(token) = session_token(headers) else {
+        return Ok(None);
+    };
+    let row = sqlx::query_as::<_, (i64, String, String, String, bool, bool, DateTime<Utc>)>(
         r#"SELECT u.id, u.email, u.display_name, u.avatar, u.is_owner, s.unlimited, u.created_at
            FROM sessions s JOIN users u ON u.id = s.user_id
            WHERE s.id = $1 AND s.expires_at > now()"#,
     )
     .bind(token)
     .fetch_optional(pool)
-    .await
-    .ok()
-    .flatten()
-    .map(
+    .await?;
+    Ok(row.map(
         |(id, email, display_name, avatar, is_owner, unlimited, created_at)| SessionUser {
             id,
             email,
@@ -281,6 +292,14 @@ async fn session_user(state: &AppState, headers: &HeaderMap) -> Option<SessionUs
             unlimited,
             created_at,
         },
+    ))
+}
+
+fn session_unavailable() -> Response {
+    fail(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "SESSION_UNAVAILABLE",
+        "暂时无法确认登录状态，请稍后重试",
     )
 }
 
@@ -402,28 +421,34 @@ struct AuthBody {
     password: String,
 }
 
-async fn auth_me(State(state): State<AppState>, headers: HeaderMap) -> Json<Value> {
+async fn auth_me(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let limit = state.cfg.timeouts.session;
     let started = Instant::now();
-    let user = match tokio::time::timeout(limit, session_user(&state, &headers)).await {
-        Ok(user) => user,
+    // 查库失败或超时返回 503，而不是 loggedIn:false：前端只在明确未登录时才登出。
+    let user = match tokio::time::timeout(limit, session_lookup(&state, &headers)).await {
+        Ok(Ok(user)) => user,
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "session lookup failed");
+            return session_unavailable();
+        }
         Err(_) => {
             tracing::warn!(
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 deadline = "critical",
                 "session lookup timed out"
             );
-            None
+            return session_unavailable();
         }
     };
     let Some(user) = user else {
-        return Json(json!({"loggedIn": false}));
+        return Json(json!({"loggedIn": false})).into_response();
     };
     Json(json!({
         "loggedIn": true,
         "unlimited": user.unlimited,
         "user": user_json(&user),
     }))
+    .into_response()
 }
 
 async fn auth_register(
@@ -3511,7 +3536,11 @@ async fn require_owner(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<SessionUser, Box<Response>> {
-    match session_user(state, headers).await {
+    let user = session_lookup(state, headers).await.map_err(|error| {
+        tracing::warn!(%error, "owner session lookup failed");
+        Box::new(session_unavailable())
+    })?;
+    match user {
         Some(user) if user.is_owner && user.unlimited => Ok(user),
         Some(user) if user.is_owner => Err(Box::new(fail(
             StatusCode::FORBIDDEN,
@@ -6172,6 +6201,35 @@ mod tests {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let body: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["loggedIn"], false);
+    }
+
+    #[tokio::test]
+    async fn auth_me_reports_unavailable_when_session_lookup_fails() {
+        let pool = crate::db::pool(
+            "postgres://user:pass@127.0.0.1:1/db",
+            Duration::from_millis(500),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let app = router(AppState::new(
+            crate::config::Config::for_test(),
+            Some(pool),
+            reqwest::Client::new(),
+        ));
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/auth/me")
+                    .header(header::COOKIE, "acg_session=abc")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_ne!(body["loggedIn"], false);
     }
 
     #[tokio::test]

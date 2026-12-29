@@ -512,7 +512,8 @@
         state.user = res.data.user;
         state.isLogin = true;
         state.unlimited = !!res.data.unlimited;
-      } else {
+      } else if (res.ok && res.data && res.data.loggedIn === false) {
+        // 只有后端明确说未登录才登出；5xx/网关超时保留当前登录态。
         state.user = null;
         state.isLogin = false;
         state.unlimited = false;
