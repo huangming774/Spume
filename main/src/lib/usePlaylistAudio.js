@@ -87,7 +87,8 @@ function applyTrack(i, { autoplay }) {
       current: 0,
       duration: 0,
     });
-    el.src = track.url;
+    // 网易云外链可能是 http://，在 HTTPS 页面上会触发混合内容警告。
+    el.src = String(track.url).replace(/^http:\/\//i, "https://");
   } else {
     emit({ trackLabel: "", trackName: "", artist: "", current: 0, duration: 0 });
     el.src = fallbackSrc;

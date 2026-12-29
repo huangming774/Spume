@@ -250,12 +250,21 @@ async fn player_urls(
                 .get("url")
                 .and_then(Value::as_str)
                 .filter(|u| u.starts_with("http"))
-                .map(str::to_string);
+                .map(force_https);
             let fee = item.get("fee").and_then(Value::as_i64).unwrap_or(0);
             out.insert(id.to_string(), (playable, fee));
         }
     }
     Ok(out)
+}
+
+/// 网易云外链常返回 http://mXXX.music.126.net，站点是 HTTPS，
+/// 直接用会触发混合内容（地址栏“不安全”）。该 CDN 支持 HTTPS，统一升级。
+fn force_https(url: &str) -> String {
+    match url.strip_prefix("http://") {
+        Some(rest) => format!("https://{rest}"),
+        None => url.to_string(),
+    }
 }
 
 /// 只需要 encode 方括号和逗号，避免为此引一个 crate。
