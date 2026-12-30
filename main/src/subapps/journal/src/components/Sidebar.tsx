@@ -1,10 +1,14 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { NavLink } from 'react-router-dom';
+import {
+  defaultSiteAvatarUrl,
+  fetchSiteProfile,
+  invalidateSiteProfile,
+  onAvatarUpdated,
+} from '../../../../lib/siteAvatar.js';
 import { useI18n } from '../i18n/I18nContext';
 import { journalTo } from '../paths';
 import { useWeather } from '../weather/WeatherContext';
-
-const AVATAR = 'https://fs.964643.xyz/1.png';
 
 const NAV = [
   { to: journalTo('/'), icon: '🏠', key: 'navHome' as const },
@@ -16,6 +20,25 @@ export function Sidebar() {
   const { t, lang, toggleLang } = useI18n();
   const { toggleWeather, weatherLabel, weatherIcon, rainy } = useWeather();
   const [collapsed, setCollapsed] = useState(false);
+  const [avatarUrl, setAvatarUrl] = useState(defaultSiteAvatarUrl);
+
+  useEffect(() => {
+    let cancelled = false;
+    const load = (force: boolean) => {
+      fetchSiteProfile({ force }).then((profile) => {
+        if (!cancelled) setAvatarUrl(profile.avatar);
+      });
+    };
+    load(false);
+    const unsubscribe = onAvatarUpdated(() => {
+      invalidateSiteProfile();
+      load(true);
+    });
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, []);
 
   return (
     <aside className={`sidebar${collapsed ? ' collapsed' : ''}`}>
@@ -29,7 +52,7 @@ export function Sidebar() {
       </button>
       <div className="sidebar-header">
         <div className="avatar">
-          <img src={AVATAR} alt="" />
+          <img src={avatarUrl} alt="" />
         </div>
         <div>
           <div className="blog-name blog-name-full">{t('blogTitle')}</div>

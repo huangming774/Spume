@@ -1,16 +1,20 @@
 import { cosAsset } from "./cosAsset.js";
 
-export const defaultSiteAvatarUrl = cosAsset("1.png");
+export const defaultSiteAvatarUrl = cosAsset("avatars/20261119042537-f3a562e0.jpg");
 
-export function siteAvatarFromProfile(data) {
-  const avatar = typeof data?.avatar === "string" ? data.avatar.trim() : "";
+function validHttpUrl(raw) {
+  const avatar = typeof raw === "string" ? raw.trim() : "";
   try {
     const url = new URL(avatar);
     if (url.protocol === "http:" || url.protocol === "https:") return avatar;
   } catch {
-    return defaultSiteAvatarUrl;
+    return "";
   }
-  return defaultSiteAvatarUrl;
+  return "";
+}
+
+export function siteAvatarFromProfile(data) {
+  return validHttpUrl(data?.avatar) || defaultSiteAvatarUrl;
 }
 
 export function siteDisplayNameFromProfile(data) {
@@ -52,20 +56,30 @@ export function onAvatarUpdated(callback) {
 
 let siteProfileCache = null;
 
-/** 取站长公开头像与昵称，带缓存；头像更换后自动失效重取。 */
+/** 取站长公开头像与昵称，带缓存；失败或空结果不长留缓存，头像更换后自动失效重取。 */
 export function fetchSiteProfile({ force = false } = {}) {
   if (siteProfileCache && !force) return siteProfileCache;
-  siteProfileCache = fetch("/api/site/avatar", {
+  const request = fetch("/api/site/avatar", {
     headers: { Accept: "application/json" },
     cache: "no-store",
   })
     .then((res) => (res.ok ? res.json() : null))
-    .then((data) => ({
-      avatar: siteAvatarFromProfile(data),
-      displayName: siteDisplayNameFromProfile(data),
-    }))
-    .catch(() => ({ avatar: defaultSiteAvatarUrl, displayName: "" }));
-  return siteProfileCache;
+    .then((data) => {
+      const hasValidAvatar = Boolean(validHttpUrl(data?.avatar));
+      if (!hasValidAvatar && siteProfileCache === request) {
+        siteProfileCache = null;
+      }
+      return {
+        avatar: siteAvatarFromProfile(data),
+        displayName: siteDisplayNameFromProfile(data),
+      };
+    })
+    .catch(() => {
+      if (siteProfileCache === request) siteProfileCache = null;
+      return { avatar: defaultSiteAvatarUrl, displayName: "" };
+    });
+  siteProfileCache = request;
+  return request;
 }
 
 export function invalidateSiteProfile() {

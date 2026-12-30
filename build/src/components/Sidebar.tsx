@@ -1,9 +1,9 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { NavLink } from 'react-router-dom';
 import { useI18n } from '../i18n/I18nContext';
 import { useWeather } from '../weather/WeatherContext';
 
-const AVATAR = 'https://fs.964643.xyz/1.png';
+const DEFAULT_AVATAR = 'https://fs.964643.xyz/avatars/20261119042537-f3a562e0.jpg';
 
 const NAV = [
   { to: '/', icon: '🏠', key: 'navHome' as const },
@@ -15,6 +15,21 @@ export function Sidebar() {
   const { t, lang, toggleLang } = useI18n();
   const { toggleWeather, weatherLabel, weatherIcon, rainy } = useWeather();
   const [collapsed, setCollapsed] = useState(false);
+  const [avatarUrl, setAvatarUrl] = useState(DEFAULT_AVATAR);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch('/api/site/avatar', { headers: { Accept: 'application/json' }, cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        const next = typeof data?.avatar === 'string' ? data.avatar.trim() : '';
+        if (!cancelled && /^https?:\/\//i.test(next)) setAvatarUrl(next);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   return (
     <aside className={`sidebar${collapsed ? ' collapsed' : ''}`}>
@@ -28,7 +43,7 @@ export function Sidebar() {
       </button>
       <div className="sidebar-header">
         <div className="avatar">
-          <img src={AVATAR} alt="" />
+          <img src={avatarUrl} alt="" />
         </div>
         <div>
           <div className="blog-name blog-name-full">{t('blogTitle')}</div>

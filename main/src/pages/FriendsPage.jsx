@@ -84,7 +84,7 @@ const FriendsPage = () => {
         if (!cancelled) setSiteAvatarUrl(profile.avatar);
       });
     };
-    load(false);
+    load(true);
     const unsubscribe = onAvatarUpdated(() => {
       invalidateSiteProfile();
       load(true);

@@ -5,7 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useWindowScroll } from "react-use";
 import { cosAsset } from "../lib/cosAsset.js";
-import { defaultSiteAvatarUrl, fetchSiteProfile, onAvatarUpdated } from "../lib/siteAvatar.js";
+import { fetchSiteProfile, onAvatarUpdated } from "../lib/siteAvatar.js";
 import { usePlaylistAudio } from "../lib/usePlaylistAudio.js";
 import VisitorNetworkBadge from "./VisitorNetworkBadge";
 import WeatherBadge from "./WeatherBadge";
@@ -64,8 +64,7 @@ const NavBar = () => {
     const load = (force) => {
       fetchSiteProfile({ force }).then((profile) => {
         if (cancelled) return;
-        // 站长没上传头像时接口回退默认图，这里保持原 logo。
-        setOwnerAvatar(profile.avatar && profile.avatar !== defaultSiteAvatarUrl ? profile.avatar : "");
+        setOwnerAvatar(profile.avatar || "");
       });
     };
     load(false);

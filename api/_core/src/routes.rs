@@ -922,7 +922,8 @@ async fn site_avatar(State(state): State<AppState>) -> Json<Value> {
         Ok(row) => row,
         Err(error) => {
             tracing::error!(error = %error, "site avatar lookup failed");
-            None
+            // 查库失败时不写进共享缓存，免得把空头像缓存 60 秒导致前端退回默认图。
+            return Json(json!({"avatar": "", "displayName": ""}));
         }
     };
     let (avatar, display_name) = match row {
