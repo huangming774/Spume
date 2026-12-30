@@ -231,7 +231,7 @@ function CoverPickerSession({
               <span className="cover-picker__title-fan">扇面画屏</span>
               <span className="cover-picker__title-grid">选择封面</span>
             </h2>
-            <span>TAOZHIYO</span>
+            <span>SPUME</span>
           </div>
           <button
             ref={closeRef}

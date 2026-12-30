@@ -47,6 +47,8 @@ const Hero = () => {
   const [failedIndexes, setFailedIndexes] = useState(() => new Set());
   const initialIndex = useRef(currentIndex);
   const pending = useRef(new Map());
+  const retryTimers = useRef(new Map());
+  const hadFailure = useRef(new Set());
   const decoded = useRef(new Set());
   const mounted = useRef(false);
 
@@ -80,42 +82,63 @@ const Hero = () => {
     if (
       !COVER_INDEXES.includes(index) ||
       pending.current.has(index) ||
+      retryTimers.current.has(index) ||
       decoded.current.has(index)
     ) return;
     setFailedIndexes((previous) => {
+      if (!previous.has(index)) return previous;
       const next = new Set(previous);
       next.delete(index);
       return next;
     });
-    const image = new Image();
-    pending.current.set(index, image);
-    image.onload = async () => {
-      try {
-        await image.decode();
-      } catch {
-        /* A loaded browser image may already be decoded. */
-      }
-      if (
-        !mounted.current ||
-        pending.current.get(index) !== image ||
-        !image.naturalWidth
-      )
-        return;
-      pending.current.delete(index);
-      decoded.current.add(index);
-      setLoadedHeroIndexes((previous) => new Set(previous).add(index));
+
+    const loadAttempt = (attempt, bustCache) => {
+      if (!mounted.current || decoded.current.has(index)) return;
+      const image = new Image();
+      pending.current.set(index, image);
+      image.onload = async () => {
+        try {
+          await image.decode();
+        } catch {
+          /* A loaded browser image may already be decoded. */
+        }
+        if (
+          !mounted.current ||
+          pending.current.get(index) !== image ||
+          !image.naturalWidth
+        )
+          return;
+        pending.current.delete(index);
+        hadFailure.current.delete(index);
+        decoded.current.add(index);
+        setLoadedHeroIndexes((previous) => new Set(previous).add(index));
+      };
+      image.onerror = () => {
+        if (!mounted.current || pending.current.get(index) !== image) return;
+        pending.current.delete(index);
+        hadFailure.current.add(index);
+        if (attempt < 2) {
+          const delay = (attempt + 1) * 700 + index * 180;
+          const timer = window.setTimeout(() => {
+            retryTimers.current.delete(index);
+            loadAttempt(attempt + 1, true);
+          }, delay);
+          retryTimers.current.set(index, timer);
+          return;
+        }
+        setFailedIndexes((previous) => new Set(previous).add(index));
+      };
+      const baseSrc = getImgSrc(index);
+      image.src = bustCache ? `${baseSrc}?r=${Date.now()}-${attempt}` : baseSrc;
     };
-    image.onerror = () => {
-      if (!mounted.current || pending.current.get(index) !== image) return;
-      pending.current.delete(index);
-      setFailedIndexes((previous) => new Set(previous).add(index));
-    };
-    image.src = getImgSrc(index);
+
+    loadAttempt(0, hadFailure.current.has(index));
   }, []);
 
   useEffect(() => {
     mounted.current = true;
     const requests = pending.current;
+    const timers = retryTimers.current;
     requestImage(initialIndex.current);
     return () => {
       mounted.current = false;
@@ -124,6 +147,8 @@ const Hero = () => {
         image.onerror = null;
       });
       requests.clear();
+      timers.forEach((timer) => window.clearTimeout(timer));
+      timers.clear();
     };
   }, [requestImage]);
 
