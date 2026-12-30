@@ -13,6 +13,23 @@ use crate::config::Config;
 const AGNES_FAILED: &str = "生图上游暂时失败了，请稍后再试。";
 pub const PROMPT_REJECTED_MESSAGE: &str = "提示词被 Agnes 拒绝了，可能包含不适合的内容或过于接近敏感描述。请修改为更安全、更中性的说法后重试。";
 
+/// Cloudflare Workers AI 当前默认生图模型（快且省免费 Neurons）。
+pub const DEFAULT_CLOUDFLARE_MODEL: &str = "@cf/black-forest-labs/flux-1-schnell";
+
+/// 已知被 Cloudflare 下线（HTTP 410 / code 5028）的旧模型。
+/// 即使线上环境变量还没来得及改，也自动切到活跃模型。
+const DEPRECATED_CLOUDFLARE_MODELS: &[&str] = &[
+    "@cf/stabilityai/stable-diffusion-xl-base-1.0",
+    "@cf/bytedance/stable-diffusion-xl-lightning",
+    "@cf/lykon/dreamshaper-8-lcm",
+];
+
+/// 主模型失败或下线时的 Cloudflare 备选模型顺序。
+const FALLBACK_CLOUDFLARE_MODELS: &[&str] = &[
+    DEFAULT_CLOUDFLARE_MODEL,
+    "@cf/leonardo/phoenix-1.0",
+];
+
 /// 上游返回的一张图。
 pub struct GeneratedImage {
     /// 临时下载地址。上游直接给图片字节时为空。
@@ -73,10 +90,36 @@ fn cloudflare_ready(cfg: &Config) -> bool {
     !cfg.cloudflare_ai_token.is_empty() && !cfg.cloudflare_account_id.is_empty()
 }
 
+/// 实际生效的 Cloudflare 模型：空值或已知下线模型自动回落到默认活跃模型。
+pub fn effective_cloudflare_model(cfg: &Config) -> &str {
+    let model = cfg.cloudflare_ai_model.trim();
+    if model.is_empty()
+        || DEPRECATED_CLOUDFLARE_MODELS
+            .iter()
+            .any(|deprecated| deprecated.eq_ignore_ascii_case(model))
+    {
+        DEFAULT_CLOUDFLARE_MODEL
+    } else {
+        model
+    }
+}
+
+/// Cloudflare 尝试顺序：首选模型在前，随后依次回退备选活跃模型（去重）。
+fn cloudflare_model_candidates(cfg: &Config) -> Vec<&str> {
+    let primary = effective_cloudflare_model(cfg);
+    let mut out = vec![primary];
+    for fallback in FALLBACK_CLOUDFLARE_MODELS {
+        if !out.iter().any(|item| item.eq_ignore_ascii_case(fallback)) {
+            out.push(fallback);
+        }
+    }
+    out
+}
+
 /// 配额接口展示的模型名。优先 Cloudflare，其次 Agnes，最后百炼。
 pub fn public_model(cfg: &Config) -> &str {
     if cloudflare_ready(cfg) {
-        &cfg.cloudflare_ai_model
+        effective_cloudflare_model(cfg)
     } else if !cfg.agnes_api_key.is_empty() || cfg.dashscope_api_key.is_empty() {
         &cfg.agnes_image_model
     } else {
@@ -331,22 +374,24 @@ fn schema_rejected(payload: &Value) -> bool {
         .unwrap_or(false)
 }
 
-async fn request_cloudflare(
+async fn request_cloudflare_model(
     http: &reqwest::Client,
     cfg: &Config,
+    model: &str,
     prompt: &str,
     size: &str,
 ) -> Result<GeneratedImage, ImageGenError> {
     let (width, height) = size_pair(size);
-    let url = cloudflare_endpoint(&cfg.cloudflare_account_id, &cfg.cloudflare_ai_model);
-    let mut raw = send_raw(
-        http,
-        &url,
-        &cfg.cloudflare_ai_token,
-        &json!({"prompt": prompt, "width": width, "height": height}),
-    )
-    .await?;
-    if schema_rejected(&raw.body) {
+    let url = cloudflare_endpoint(&cfg.cloudflare_account_id, model);
+    // flux-1-schnell 只接收 prompt（传 width/height 会直接 400），省掉一次无效往返。
+    let prompt_only = model.eq_ignore_ascii_case(DEFAULT_CLOUDFLARE_MODEL);
+    let initial_body = if prompt_only {
+        json!({"prompt": prompt})
+    } else {
+        json!({"prompt": prompt, "width": width, "height": height})
+    };
+    let mut raw = send_raw(http, &url, &cfg.cloudflare_ai_token, &initial_body).await?;
+    if !prompt_only && schema_rejected(&raw.body) {
         raw = send_raw(
             http,
             &url,
@@ -358,24 +403,43 @@ async fn request_cloudflare(
     if !(200..300).contains(&raw.status) {
         log_provider("cloudflare", raw.status, &raw.body);
         return Err(ImageGenError::ProviderDetail(provider_detail(
-            "cloudflare",
+            model,
             raw.status,
             &raw.body,
         )));
     }
     let bytes = cloudflare_image(&raw.content_type, &raw.bytes).ok_or_else(|| {
         log_provider("cloudflare", raw.status, &raw.body);
-        ImageGenError::ProviderDetail(provider_detail("cloudflare", raw.status, &raw.body))
+        ImageGenError::ProviderDetail(provider_detail(model, raw.status, &raw.body))
     })?;
     Ok(GeneratedImage {
         url: String::new(),
         bytes: Some(bytes),
-        model: cfg.cloudflare_ai_model.clone(),
+        model: model.to_string(),
         size: size.to_string(),
         request_id: String::new(),
         width,
         height,
     })
+}
+
+async fn request_cloudflare(
+    http: &reqwest::Client,
+    cfg: &Config,
+    prompt: &str,
+    size: &str,
+) -> Result<GeneratedImage, ImageGenError> {
+    let mut last_error = ImageGenError::Provider;
+    for model in cloudflare_model_candidates(cfg) {
+        match request_cloudflare_model(http, cfg, model, prompt, size).await {
+            Ok(image) => return Ok(image),
+            Err(error) => {
+                tracing::warn!(model, %error, "cloudflare image model failed; trying fallback model");
+                last_error = error;
+            }
+        }
+    }
+    Err(last_error)
 }
 
 struct UpstreamBody {
@@ -467,10 +531,14 @@ fn prompt_rejected(status: u16, payload: &Value) -> bool {
 }
 
 fn error_summary(payload: &Value) -> (String, String) {
-    let error = payload.get("error");
+    let first_cf_error = payload
+        .get("errors")
+        .and_then(Value::as_array)
+        .and_then(|rows| rows.first());
+    let error = payload.get("error").or(first_cf_error);
     let code = error
-        .and_then(|value| json_text(value, &["code", "type", "error_code"]))
-        .or_else(|| json_text(payload, &["code", "type", "error_code"]))
+        .and_then(|value| json_text_or_int(value, &["code", "type", "error_code"]))
+        .or_else(|| json_text_or_int(payload, &["code", "type", "error_code"]))
         .unwrap_or_default();
     let message = error
         .and_then(|value| match value {
@@ -480,6 +548,14 @@ fn error_summary(payload: &Value) -> (String, String) {
         .or_else(|| json_text(payload, &["message", "msg", "detail", "error_description"]))
         .unwrap_or_default();
     (code, message)
+}
+
+fn json_text_or_int(value: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| match value.get(*key) {
+        Some(Value::String(text)) => nonempty(text),
+        Some(Value::Number(num)) => Some(num.to_string()),
+        _ => None,
+    })
 }
 
 fn json_text(value: &Value, keys: &[&str]) -> Option<String> {
@@ -644,5 +720,41 @@ mod tests {
         let rejected = json!({"errors":[{"message":"Additional properties '/width' not allowed","code":5006}]});
         assert!(schema_rejected(&rejected));
         assert!(!schema_rejected(&json!({"errors":[{"message":"busy"}]})));
+    }
+
+    #[test]
+    fn deprecated_cloudflare_model_falls_back_to_active_default() {
+        let mut cfg = Config::for_test();
+        cfg.cloudflare_account_id = "account".into();
+        cfg.cloudflare_ai_token = "token".into();
+        cfg.cloudflare_ai_model = "@cf/stabilityai/stable-diffusion-xl-base-1.0".into();
+        assert_eq!(public_model(&cfg), DEFAULT_CLOUDFLARE_MODEL);
+        assert_eq!(
+            cloudflare_model_candidates(&cfg),
+            vec![DEFAULT_CLOUDFLARE_MODEL, "@cf/leonardo/phoenix-1.0"]
+        );
+
+        cfg.cloudflare_ai_model = "@cf/leonardo/lucid-origin".into();
+        assert_eq!(public_model(&cfg), "@cf/leonardo/lucid-origin");
+        assert_eq!(
+            cloudflare_model_candidates(&cfg),
+            vec![
+                "@cf/leonardo/lucid-origin",
+                DEFAULT_CLOUDFLARE_MODEL,
+                "@cf/leonardo/phoenix-1.0"
+            ]
+        );
+    }
+
+    #[test]
+    fn error_summary_reads_cloudflare_errors_array() {
+        let payload = json!({
+            "errors": [{"message": "Model has been deprecated", "code": 5028}],
+            "success": false
+        });
+        assert_eq!(
+            error_summary(&payload),
+            ("5028".into(), "Model has been deprecated".into())
+        );
     }
 }

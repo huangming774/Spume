@@ -132,7 +132,7 @@ impl Config {
             cloudflare_ai_token: env_first(&["CLOUDFLARE_AI_TOKEN", "CLOUDFLARE_API_TOKEN"]),
             cloudflare_ai_model: env(
                 "CLOUDFLARE_AI_MODEL",
-                "@cf/stabilityai/stable-diffusion-xl-base-1.0",
+                "@cf/black-forest-labs/flux-1-schnell",
             ),
             bilibili_uid: env("BILIBILI_UID", "1061280173"),
             osm_tile_host: env("OSM_TILE_HOST", "https://tile.openstreetmap.org")
@@ -198,7 +198,7 @@ impl Config {
             agnes_image_model: "agnes-image-2.1-flash".into(),
             cloudflare_account_id: String::new(),
             cloudflare_ai_token: String::new(),
-            cloudflare_ai_model: "@cf/stabilityai/stable-diffusion-xl-base-1.0".into(),
+            cloudflare_ai_model: "@cf/black-forest-labs/flux-1-schnell".into(),
             bilibili_uid: "1061280173".into(),
             osm_tile_host: "https://tile.openstreetmap.org".into(),
             r2_account_id: "account".into(),
