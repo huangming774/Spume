@@ -5,6 +5,7 @@
 //! 三个都没配时，接口告诉前端生图还不能用。
 
 use base64::Engine;
+use serde::Serialize;
 use serde_json::{json, Value};
 use thiserror::Error;
 
@@ -27,7 +28,22 @@ const DEPRECATED_CLOUDFLARE_MODELS: &[&str] = &[
 /// 主模型失败或下线时的 Cloudflare 备选模型顺序。
 const FALLBACK_CLOUDFLARE_MODELS: &[&str] = &[
     DEFAULT_CLOUDFLARE_MODEL,
+    "@cf/leonardo/lucid-origin",
     "@cf/leonardo/phoenix-1.0",
+];
+
+/// 暴露给前端下拉框的生图模型选项。
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct ImageModelOption {
+    pub id: String,
+    pub label: String,
+    pub provider: &'static str,
+}
+
+const CLOUDFLARE_CATALOG: &[(&str, &str)] = &[
+    (DEFAULT_CLOUDFLARE_MODEL, "FLUX.1 Schnell（快·省额度）"),
+    ("@cf/leonardo/lucid-origin", "Leonardo Lucid Origin"),
+    ("@cf/leonardo/phoenix-1.0", "Leonardo Phoenix 1.0"),
 ];
 
 /// 上游返回的一张图。
@@ -127,6 +143,52 @@ pub fn public_model(cfg: &Config) -> &str {
     }
 }
 
+/// 所有已配置且允许前端自由选择的生图模型列表。
+pub fn available_models(cfg: &Config) -> Vec<ImageModelOption> {
+    let mut out = Vec::new();
+    let mut push_unique = |id: &str, label: String, provider: &'static str| {
+        let id = id.trim();
+        if id.is_empty() || out.iter().any(|item: &ImageModelOption| item.id == id) {
+            return;
+        }
+        out.push(ImageModelOption {
+            id: id.to_string(),
+            label,
+            provider,
+        });
+    };
+    if cloudflare_ready(cfg) {
+        let primary = effective_cloudflare_model(cfg);
+        if !CLOUDFLARE_CATALOG
+            .iter()
+            .any(|(id, _)| id.eq_ignore_ascii_case(primary))
+        {
+            push_unique(primary, primary.to_string(), "cloudflare");
+        }
+        for (id, label) in CLOUDFLARE_CATALOG {
+            push_unique(id, (*label).to_string(), "cloudflare");
+        }
+    }
+    if !cfg.agnes_api_key.is_empty() {
+        let id = cfg.agnes_image_model.trim();
+        push_unique(id, format!("Agnes · {id}"), "agnes");
+    }
+    if !cfg.dashscope_api_key.is_empty() {
+        let id = cfg.dashscope_image_model.trim();
+        push_unique(id, format!("通义万相 · {id}"), "dashscope");
+    }
+    out
+}
+
+/// 校验前端指定的生图模型是否在白名单内。
+pub fn is_allowed_model(cfg: &Config, requested: &str) -> bool {
+    let requested = requested.trim();
+    !requested.is_empty()
+        && available_models(cfg)
+            .iter()
+            .any(|item| item.id == requested)
+}
+
 /// Agnes 的图片生成地址。基址已经带 `/v1` 时不再重复添加。
 pub fn agnes_endpoint(base: &str) -> String {
     let base = base.trim().trim_end_matches('/');
@@ -186,6 +248,36 @@ pub fn dashscope_image(payload: &Value) -> Option<GeneratedImage> {
         width: i32::try_from(width).unwrap_or(0),
         height: i32::try_from(height).unwrap_or(0),
     })
+}
+
+/// 支持按用户选择的模型生图；未指定或 `"auto"` 时走自动优先与降级链。
+pub async fn generate_with_model(
+    http: &reqwest::Client,
+    cfg: &Config,
+    prompt: &str,
+    size: &str,
+    requested_model: Option<&str>,
+) -> Result<GeneratedImage, ImageGenError> {
+    let chosen = requested_model
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("auto"));
+    let Some(model) = chosen else {
+        return generate(http, cfg, prompt, size).await;
+    };
+    let size = normalize_size(size);
+    let Some(option) = available_models(cfg)
+        .into_iter()
+        .find(|item| item.id == model)
+    else {
+        return Err(ImageGenError::ProviderDetail(format!(
+            "unsupported model: {model}"
+        )));
+    };
+    match option.provider {
+        "cloudflare" => request_cloudflare_model(http, cfg, &option.id, prompt, size).await,
+        "agnes" => request_agnes(http, cfg, prompt, size).await,
+        _ => request_dashscope(http, cfg, prompt, size).await,
+    }
 }
 
 /// 调用已配置的上游。Cloudflare 优先于 Agnes，Agnes 优先于百炼。
@@ -731,7 +823,11 @@ mod tests {
         assert_eq!(public_model(&cfg), DEFAULT_CLOUDFLARE_MODEL);
         assert_eq!(
             cloudflare_model_candidates(&cfg),
-            vec![DEFAULT_CLOUDFLARE_MODEL, "@cf/leonardo/phoenix-1.0"]
+            vec![
+                DEFAULT_CLOUDFLARE_MODEL,
+                "@cf/leonardo/lucid-origin",
+                "@cf/leonardo/phoenix-1.0"
+            ]
         );
 
         cfg.cloudflare_ai_model = "@cf/leonardo/lucid-origin".into();
@@ -744,6 +840,9 @@ mod tests {
                 "@cf/leonardo/phoenix-1.0"
             ]
         );
+        assert!(is_allowed_model(&cfg, DEFAULT_CLOUDFLARE_MODEL));
+        assert!(is_allowed_model(&cfg, "@cf/leonardo/phoenix-1.0"));
+        assert!(!is_allowed_model(&cfg, "@cf/evil/not-allowed"));
     }
 
     #[test]

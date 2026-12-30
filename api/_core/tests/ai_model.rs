@@ -1,7 +1,9 @@
 use std::time::{Duration, Instant};
 
 use serde_json::json;
-use taozhiyy_api::ai_model::{filter_avoid, filter_avoid_for, free_text_models, pick_random};
+use taozhiyy_api::ai_model::{
+    filter_avoid, filter_avoid_for, free_text_model_options, free_text_models, pick_random,
+};
 
 #[test]
 fn free_models_are_filtered_by_suffix_price_and_text_output() {
@@ -77,4 +79,23 @@ fn avoid_list_drops_recently_failed_models_only() {
     );
 
     assert_eq!(filter_avoid(&models, &[]), models, "空回避名单不影响候选");
+}
+
+#[test]
+fn free_model_options_strip_free_suffix_from_labels() {
+    let body = json!({"data": [
+        {"id": "google/gemma-4-31b-it:free",
+         "name": "Google: Gemma 4 31B  (free)",
+         "architecture": {"output_modalities": ["text"]},
+         "pricing": {"prompt": "0", "completion": "0"}},
+        {"id": "z-ai/glm-5.3:free",
+         "architecture": {"output_modalities": ["text"]},
+         "pricing": {"prompt": "0", "completion": "0"}}
+    ]});
+    let options = free_text_model_options(&body);
+    assert_eq!(options.len(), 2);
+    assert_eq!(options[0].id, "google/gemma-4-31b-it:free");
+    assert_eq!(options[0].label, "Google: Gemma 4 31B");
+    assert_eq!(options[1].id, "z-ai/glm-5.3:free");
+    assert_eq!(options[1].label, "z-ai/glm-5.3");
 }

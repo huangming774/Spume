@@ -20,6 +20,28 @@
     "https://fs.964643.xyz/avatars/20261119042537-f3a562e0.jpg";
   var LIMITS = { chat: 2000, image: 1200 };
   var API_AVATAR = "/api/auth/avatar";
+  var CHAT_MODEL_KEY = "spume-ai-chat-model";
+  var IMAGE_MODEL_KEY = "spume-ai-image-model";
+
+  function loadSavedModel(key) {
+    try {
+      return (localStorage.getItem(key) || "").trim() || "auto";
+    } catch (e) {
+      return "auto";
+    }
+  }
+
+  function saveModelChoice(key, value) {
+    try {
+      if (!value || value === "auto") {
+        localStorage.removeItem(key);
+      } else {
+        localStorage.setItem(key, value);
+      }
+    } catch (e) {
+      /* 存储不可用时忽略 */
+    }
+  }
 
   var state = {
     open: false,
@@ -36,6 +58,12 @@
     imageLimit: 0,
     imageUsed: 0,
     imageRemaining: 0,
+    chatModels: [],
+    imageModels: [],
+    chatModel: loadSavedModel(CHAT_MODEL_KEY),
+    imageModel: loadSavedModel(IMAGE_MODEL_KEY),
+    activeChatModel: "",
+    activeImageModel: "",
     isLogin: false,
     unlimited: false,
     user: null,
@@ -645,7 +673,55 @@
     }
     updateCount();
     updateQuotaLabel();
+    renderModelSelect();
     if (state.mode === "image") refreshImageQuota();
+  }
+
+  function renderModelSelect() {
+    if (!ui.modelSelect) return;
+    var isImage = state.mode === "image";
+    var list = isImage ? state.imageModels : state.chatModels;
+    var current = isImage ? state.imageModel : state.chatModel;
+    var autoLabel = isImage
+      ? "自动选择（默认）"
+      : "自动轮换（免费）";
+
+    if (
+      current &&
+      current !== "auto" &&
+      list.length > 0 &&
+      !list.some(function (item) { return item && item.id === current; })
+    ) {
+      current = "auto";
+      if (isImage) {
+        state.imageModel = "auto";
+        saveModelChoice(IMAGE_MODEL_KEY, "auto");
+      } else {
+        state.chatModel = "auto";
+        saveModelChoice(CHAT_MODEL_KEY, "auto");
+      }
+    }
+
+    ui.modelSelect.innerHTML = "";
+    var autoOpt = document.createElement("option");
+    autoOpt.value = "auto";
+    autoOpt.textContent = autoLabel;
+    ui.modelSelect.appendChild(autoOpt);
+
+    for (var i = 0; i < list.length; i++) {
+      var item = list[i];
+      if (!item || !item.id) continue;
+      var opt = document.createElement("option");
+      opt.value = item.id;
+      opt.textContent = item.label || item.id;
+      ui.modelSelect.appendChild(opt);
+    }
+
+    ui.modelSelect.value = current || "auto";
+    ui.modelSelect.setAttribute("aria-label", isImage ? "选择生图模型" : "选择聊天模型");
+    if (ui.modelLabel) {
+      ui.modelLabel.textContent = isImage ? "生图模型" : "聊天模型";
+    }
   }
 
   function updateCount() {
@@ -719,6 +795,28 @@
     ui.modeTabs.appendChild(ui.modeChat);
     ui.modeTabs.appendChild(ui.modeImage);
     aside.appendChild(ui.modeTabs);
+
+    ui.modelLabel = el("div", "bai-side-label", "聊天模型");
+    aside.appendChild(ui.modelLabel);
+    var modelWrap = el("div", "bai-model-wrap");
+    var modelSelect = document.createElement("select");
+    modelSelect.id = "blog-ai-model-select";
+    modelSelect.className = "bai-model-select";
+    modelSelect.setAttribute("aria-label", "选择聊天模型");
+    modelSelect.addEventListener("change", function () {
+      var picked = (modelSelect.value || "").trim() || "auto";
+      if (state.mode === "image") {
+        state.imageModel = picked;
+        saveModelChoice(IMAGE_MODEL_KEY, picked);
+      } else {
+        state.chatModel = picked;
+        saveModelChoice(CHAT_MODEL_KEY, picked);
+      }
+    });
+    ui.modelSelect = modelSelect;
+    modelWrap.appendChild(modelSelect);
+    aside.appendChild(modelWrap);
+    renderModelSelect();
 
     aside.appendChild(el("div", "bai-side-label", "当前页面"));
     var ctxCard = el("div", "bai-context-card");
@@ -1112,6 +1210,11 @@
     if (data.isLogin != null) state.isLogin = !!data.isLogin;
     if (data.unlimited != null) state.unlimited = !!data.unlimited;
     if (data.imageEnabled != null) state.imageEnabled = !!data.imageEnabled;
+    if (typeof data.model === "string") state.activeImageModel = data.model;
+    if (Array.isArray(data.models)) {
+      state.imageModels = data.models;
+      if (state.mode === "image") renderModelSelect();
+    }
   }
 
   function refreshAllQuotas() {
@@ -1139,6 +1242,11 @@
           state.isLogin = !!res.data.isLogin;
           state.unlimited = !!res.data.unlimited;
           if (res.data.chatEnabled != null) state.chatEnabled = !!res.data.chatEnabled;
+          if (typeof res.data.model === "string") state.activeChatModel = res.data.model;
+          if (Array.isArray(res.data.models)) {
+            state.chatModels = res.data.models;
+            if (state.mode === "chat") renderModelSelect();
+          }
         }
         updateQuotaLabel();
       })
@@ -1194,11 +1302,16 @@
     input.value = "";
     var thinking = appendMsg(ui.messages, "bot", "正在生成图片...");
 
+    var imagePayload = { prompt: text, size: "1024*1024" };
+    if (state.imageModel && state.imageModel !== "auto") {
+      imagePayload.model = state.imageModel;
+    }
+
     fetch(API_IMAGE, {
       method: "POST",
       credentials: "include",
       headers: { "Content-Type": "application/json", Accept: "application/json" },
-      body: JSON.stringify({ prompt: text, size: "1024*1024" }),
+      body: JSON.stringify(imagePayload),
     })
       .then(function (r) {
         return r.json().then(function (d) {
@@ -1269,21 +1382,25 @@
     input.value = "";
     var thinking = appendMsg(ui.messages, "bot", "思考中...");
 
+    var chatPayload =
+      window.BlogAIPageContext &&
+      typeof window.BlogAIPageContext.createChatPayload === "function"
+        ? window.BlogAIPageContext.createChatPayload(text, ctx)
+        : {
+            message: text,
+            pageUrl: ctx.pageUrl,
+            pageTitle: ctx.pageTitle,
+            pageContext: ctx,
+          };
+    if (state.chatModel && state.chatModel !== "auto") {
+      chatPayload.model = state.chatModel;
+    }
+
     fetch(API_CHAT, {
       method: "POST",
       credentials: "include",
       headers: { "Content-Type": "application/json", Accept: "application/json" },
-      body: JSON.stringify(
-        window.BlogAIPageContext &&
-          typeof window.BlogAIPageContext.createChatPayload === "function"
-          ? window.BlogAIPageContext.createChatPayload(text, ctx)
-          : {
-              message: text,
-              pageUrl: ctx.pageUrl,
-              pageTitle: ctx.pageTitle,
-              pageContext: ctx,
-            }
-      ),
+      body: JSON.stringify(chatPayload),
     })
       .then(function (r) {
         return r.json().then(function (d) {

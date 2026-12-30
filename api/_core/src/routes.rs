@@ -2277,7 +2277,10 @@ async fn chat_quota(State(state): State<AppState>, headers: HeaderMap) -> Respon
         Ok(value) => value,
         Err(response) => return *response,
     };
-    Json(quota_json(&state, &user, limit, used).await).into_response()
+    let mut body = quota_json(&state, &user, limit, used).await;
+    body["model"] = json!(crate::ai_model::cached_or_default(&state));
+    body["models"] = json!(crate::ai_model::available_models(&state).await);
+    Json(body).into_response()
 }
 
 #[derive(Deserialize)]
@@ -2299,6 +2302,7 @@ struct ChatPageContext {
 #[derive(Deserialize)]
 struct ChatBody {
     message: Option<String>,
+    model: Option<String>,
     #[serde(rename = "pageUrl")]
     page_url: Option<String>,
     #[serde(rename = "pageTitle")]
@@ -2399,13 +2403,32 @@ async fn chat_post(
                 .unwrap_or(""),
         },
     );
-    // 模型走免费轮换（ai_model 每天随机挑），现检失败才用 DEEPSEEK_MODEL 兜底。
-    // 免费模型经常被下线/限权（403/404/429）：标记坏模型换一个重试，别让一个模型卡死全天。
+    // 指定模型时走白名单校验，避免绕过免费模型限制；未指定或 "auto" 时自动轮换。
+    let requested_model = body
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("auto"))
+        .map(str::to_string);
+    if let Some(chosen) = requested_model.as_deref() {
+        if !crate::ai_model::is_allowed(&state, chosen).await {
+            release_chat_turn(&state, &headers, &user).await;
+            return fail(
+                StatusCode::BAD_REQUEST,
+                "INVALID_MODEL",
+                "所选聊天模型暂不可用，请换一个模型或切换为自动轮换。",
+            );
+        }
+    }
+    let pinned_model = requested_model.is_some();
     let endpoint = format!(
         "{}/v1/chat/completions",
         state.cfg.deepseek_base_url.trim_end_matches('/')
     );
-    let mut model = crate::ai_model::resolve(&state).await;
+    let mut model = match requested_model {
+        Some(chosen) => chosen,
+        None => crate::ai_model::resolve(&state).await,
+    };
     let mut attempts = 0_u8;
     let response = loop {
         attempts += 1;
@@ -2432,12 +2455,19 @@ async fn chat_post(
             break sent;
         }
         let detail = sent.text().await.unwrap_or_default();
-        // 403/404/429 是模型侧拒绝，换个模型再试；其它状态码（401/402/400…）重试也没用。
+        // 403/404/429 是模型侧拒绝：自动模式换个模型重试；手动指定模型时直接提示切换。
         let model_rejected = matches!(status.as_u16(), 403 | 404 | 429);
-        if !model_rejected || attempts >= 3 {
+        if pinned_model || !model_rejected || attempts >= 3 {
             release_chat_turn(&state, &headers, &user).await;
             if let Err(response) = record_chat(&state, &user, ChatStat::UpstreamError).await {
                 return *response;
+            }
+            if pinned_model && model_rejected {
+                quota["error"] = json!("CHAT_UPSTREAM_ERROR");
+                quota["message"] = json!(format!(
+                    "所选模型（{model}）暂时繁忙或不可用，请换一个模型或切换为「自动轮换」。"
+                ));
+                return (StatusCode::BAD_GATEWAY, Json(quota)).into_response();
             }
             return chat_upstream(
                 quota,
@@ -2489,6 +2519,7 @@ async fn chat_post(
         (limit - used - 1).max(0)
     });
     quota["reply"] = json!(reply);
+    quota["model"] = json!(model);
     Json(quota).into_response()
 }
 
@@ -2990,6 +3021,7 @@ fn image_quota_json(state: &AppState, user: &Option<SessionUser>, limit: i64, us
         "imageEnabled": enabled,
         "canGenerate": user.is_some() && enabled && (unlimited || used < limit),
         "model": crate::image_gen::public_model(&state.cfg),
+        "models": crate::image_gen::available_models(&state.cfg),
         "promptExtend": false,
         "userId": user.as_ref().map(|item| item.id).unwrap_or(0)
     })
@@ -3138,6 +3170,7 @@ struct ImageBody {
     #[serde(default)]
     prompt: String,
     size: Option<String>,
+    model: Option<String>,
 }
 
 async fn image_create(
@@ -3216,7 +3249,28 @@ async fn image_generate_flow(
 ) -> Response {
     let quota = quota.clone();
     let size = crate::image_gen::normalize_size(request.size.as_deref().unwrap_or(""));
-    let generated = match crate::image_gen::generate(&state.http, &state.cfg, prompt, size).await {
+    let requested_model = request
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("auto"));
+    if let Some(chosen) = requested_model {
+        if !crate::image_gen::is_allowed_model(&state.cfg, chosen) {
+            let mut body = quota;
+            body["error"] = json!("INVALID_MODEL");
+            body["message"] = json!("所选生图模型暂不可用，请重新选择。");
+            return (StatusCode::BAD_REQUEST, Json(body)).into_response();
+        }
+    }
+    let generated = match crate::image_gen::generate_with_model(
+        &state.http,
+        &state.cfg,
+        prompt,
+        size,
+        requested_model,
+    )
+    .await
+    {
         Ok(generated) => generated,
         Err(crate::image_gen::ImageGenError::PromptRejected) => {
             let mut body = quota;

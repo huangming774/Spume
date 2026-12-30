@@ -225,6 +225,33 @@ body.bai-app-open { overflow: hidden; }
   box-shadow: 0 8px 18px rgba(116, 192, 252, 0.2);
 }
 
+.bai-model-wrap {
+  position: relative;
+}
+
+.bai-model-select {
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 28px 6px 11px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 212, 59, 0.55);
+  background: rgba(255, 255, 255, 0.72);
+  color: var(--bai-text);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  outline: none;
+  text-overflow: ellipsis;
+  transition: border-color 0.2s ease, background 0.2s ease, box-shadow 0.2s ease;
+}
+
+.bai-model-select:hover,
+.bai-model-select:focus {
+  background: rgba(255, 255, 255, 0.94);
+  border-color: var(--bai-pink);
+  box-shadow: 0 6px 16px rgba(255, 143, 171, 0.16);
+}
+
 .bai-context-card {
   padding: 11px 12px;
   border-radius: 13px;
@@ -1162,6 +1189,18 @@ body.blog-ai-image-open {
     grid-auto-flow: column;
     grid-template-columns: none;
     max-width: max-content;
+  }
+
+  .bai-model-wrap {
+    flex: 1 1 130px;
+    min-width: 110px;
+    max-width: 190px;
+  }
+
+  .bai-model-select {
+    min-height: 32px;
+    padding: 4px 20px 4px 9px;
+    font-size: 11.5px;
   }
 
   #blog-ai-messages {
