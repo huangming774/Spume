@@ -42,9 +42,22 @@ const friendAvatarInitial = (name = "") => {
   return initial?.toUpperCase() || "友";
 };
 
+// 没填头像的友链先试对方站点的 favicon，都加载失败再显示首字母。
+const friendFaviconUrl = (url) => {
+  try {
+    const { protocol, origin } = new URL(url);
+    return protocol === "https:" || protocol === "http:" ? `${origin}/favicon.ico` : "";
+  } catch {
+    return "";
+  }
+};
+
+const friendAvatarCandidates = (friend) =>
+  [...new Set([friend.avatar, friendFaviconUrl(friend.url)].filter(Boolean))];
+
 const FriendsPage = () => {
   const [copied, setCopied] = useState(false);
-  const [failedFriendAvatars, setFailedFriendAvatars] = useState(() => new Set());
+  const [failedFriendAvatars, setFailedFriendAvatars] = useState(() => new Map());
   const [siteAvatarUrl, setSiteAvatarUrl] = useState(defaultSiteAvatarUrl);
   const copyBlock = buildSiteFriendCard(siteAvatarUrl);
   const { items: friendEntries } = useEntries("friend");
@@ -82,12 +95,12 @@ const FriendsPage = () => {
     };
   }, []);
 
-  const handleFriendAvatarError = (name) => {
+  const handleFriendAvatarError = (name, attempt) => {
     setFailedFriendAvatars((current) => {
-      if (current.has(name)) return current;
+      if ((current.get(name) || 0) > attempt) return current;
 
-      const next = new Set(current);
-      next.add(name);
+      const next = new Map(current);
+      next.set(name, attempt + 1);
       return next;
     });
   };
@@ -149,7 +162,9 @@ const FriendsPage = () => {
           )}
           <div className="mt-6 grid gap-5 md:grid-cols-2 xl:grid-cols-3">
             {cards.map((friend) => {
-              const avatarFailed = !friend.avatar || failedFriendAvatars.has(friend.name);
+              const avatarAttempt = failedFriendAvatars.get(friend.name) || 0;
+              const avatarSrc = friendAvatarCandidates(friend)[avatarAttempt];
+              const avatarFailed = !avatarSrc;
 
               return (
                 <a
@@ -170,12 +185,13 @@ const FriendsPage = () => {
                         </span>
                       ) : (
                         <img
-                          src={friend.avatar}
+                          key={avatarSrc}
+                          src={avatarSrc}
                           alt={friend.name}
                           referrerPolicy="no-referrer"
                           loading="lazy"
                           decoding="async"
-                          onError={() => handleFriendAvatarError(friend.name)}
+                          onError={() => handleFriendAvatarError(friend.name, avatarAttempt)}
                           className="friends-winter-avatar h-16 w-16 object-cover"
                         />
                       )}

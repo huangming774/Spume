@@ -5776,7 +5776,11 @@ async fn owner_friend_approve(
         )
         .await
         {
-            Ok(saved) => saved.id,
+            Ok(saved) => {
+                // 不清缓存的话，朋友页最多要等 30 秒（content:friend 的 TTL）才看到新友链。
+                invalidate_content_caches(&state, "friend").await;
+                saved.id
+            }
             Err(error) => return content_error(error, "FRIEND_APPROVE_FAILED"),
         }
     };
