@@ -11,7 +11,7 @@ export function Layout() {
 
   useEffect(() => {
     window.scrollTo({ top: 0, behavior: 'instant' });
-    document.title = zh ? '创造纪事 · 时光档案馆 | Spume' : 'Chronicle · The Time Archive | Taozhiyy';
+    document.title = zh ? '创造纪事 · 时光档案馆 | Spume' : 'Chronicle · The Time Archive | Spume';
   }, [pathname, zh]);
 
   return (
@@ -20,7 +20,7 @@ export function Layout() {
       <header className="archive-header">
         <Link to={journalTo("/")} className="archive-brand" aria-label={zh ? '创造纪事首页' : 'Chronicle home'}>
           <span className="archive-brand-mark"><Library size={21} strokeWidth={1.5} /></span>
-          <span><strong>{zh ? '创造纪事' : 'Chronicle'}</strong><small>TAOZHIYY / ARCHIVE 03</small></span>
+          <span><strong>{zh ? '创造纪事' : 'Chronicle'}</strong><small>SPUME / ARCHIVE 03</small></span>
         </Link>
         <nav aria-label={zh ? '档案馆导航' : 'Archive navigation'}>
           <NavLink to={journalTo("/")} end>{zh ? '时光轴' : 'Timeline'}</NavLink>

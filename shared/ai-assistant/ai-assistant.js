@@ -6,7 +6,6 @@
   var API_CHAT = "/api/chat";
   var API_IMAGE = "/api/ai/image";
   var API_AUTH = "/api/auth";
-  var OWNER_EMAIL = "shangkesan9@gmail.com";
   var LIMIT_MSG = "今日提问次数用完啦，明天再来问我吧～";
   var IMAGE_LIMIT_MSG = "今日生图次数用完啦，明天再来画吧～";
   var RATE_LIMIT_MSG = "提问太快啦，请稍等 5 秒再试～";
@@ -18,7 +17,7 @@
     "生图还没配置 Agnes API Key，站长配好后就能用了。";
 
   var LOGO_URL =
-    "https://fs.964643.xyz/AI%E8%87%AA%E5%8A%A8%E5%8C%96%E5%8D%9A%E5%AE%A2%E5%9B%BE%E7%89%87/main/img/logo.png";
+    "https://fs.964643.xyz/avatars/20261119042537-f3a562e0.jpg";
   var LIMITS = { chat: 2000, image: 1200 };
   var API_AVATAR = "/api/auth/avatar";
 
@@ -466,7 +465,7 @@
 
     if (!isLogin) {
       ui.authModalBody.appendChild(
-        el("p", "acct-auth-hint", OWNER_EMAIL + " 为站长专用邮箱，不可注册")
+        el("p", "acct-auth-hint", "站长专用邮箱不可注册")
       );
     }
 
@@ -697,7 +696,7 @@
     brandMark.appendChild(logo);
     var brandText = el("div", "bai-brand-text");
     brandText.appendChild(el("b", null, "博客小精灵"));
-    brandText.appendChild(el("span", null, "taozhiyy · AI"));
+    brandText.appendChild(el("span", null, "Spume · AI"));
     brand.appendChild(brandMark);
     brand.appendChild(brandText);
     aside.appendChild(brand);
@@ -1023,7 +1022,7 @@
     } catch (err) {
       // Fall through to a stable default name.
     }
-    return "taozhiyy-ai-image.png";
+    return "spume-ai-image.png";
   }
 
   function triggerImageDownload(url, filename) {

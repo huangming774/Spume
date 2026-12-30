@@ -24,7 +24,7 @@ const prizes = [
     label: "Homepage Source",
     title: "Homepage Learning Reference",
     description:
-      "The early homepage learned from Adrian Hajdin's award-winning website tutorial, then kept being reshaped into Taozhiyy's own visual language.",
+      "The early homepage learned from Adrian Hajdin's award-winning website tutorial, then kept being reshaped into Spume's own visual language.",
     href: "https://github.com/adrianhajdin/award-winning-website#introduction",
     visual: `${SOURCE_ASSET_BASE}/swordman.webp`,
     action: "Open reference",

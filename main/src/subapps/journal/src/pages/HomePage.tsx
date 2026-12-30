@@ -69,7 +69,7 @@ export function HomePage() {
   return (
     <div className="chronicle">
       <section className="chronicle-intro" aria-labelledby="chronicle-title">
-        <div className="chronicle-kicker"><span className="archive-status-dot" />THE TIME ARCHIVE<span className="chronicle-issue">VOL. 03 / TAOZHIYY</span></div>
+        <div className="chronicle-kicker"><span className="archive-status-dot" />THE TIME ARCHIVE<span className="chronicle-issue">VOL. 03 / SPUME</span></div>
         <div className="chronicle-intro-line">
           <div><p className="chronicle-overline">{zh ? '一座小站的生长切片' : 'A small website, a growing story'}</p>
             <h1 id="chronicle-title">{zh ? '创造纪事' : 'The Chronicle'}<span className="chronicle-title-dot">.</span></h1>
@@ -145,7 +145,7 @@ export function HomePage() {
                       alt={zh ? '关于我页面的当前画面' : 'The current About page'}
                       caption={zh ? '页面留影 / 关于我 · 2026.10.26' : 'Page snapshot / About · 2026.10.26'} />}
                     {entry.slug === 'site-growth-04-homepage-originalization' && <ArchiveImage src={homeSnapshot}
-                      alt={zh ? 'Spume首页的当前画面' : 'The current Taozhiyy home page'}
+                      alt={zh ? 'Spume首页的当前画面' : 'The current Spume home page'}
                       caption={zh ? '页面留影 / 主站首页 · 2026.10.26' : 'Page snapshot / Main site · 2026.10.26'} />}
                     {entry.slug === 'site-growth-02-frontend-design' && <div className="record-memory">
                       <ArchiveImage src={previousHome} portrait alt={zh ? '上一版创作屋的移动端截图' : 'Previous studio mobile layout'}

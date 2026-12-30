@@ -5,7 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useWindowScroll } from "react-use";
 import { cosAsset } from "../lib/cosAsset.js";
-import { fetchSiteProfile, onAvatarUpdated } from "../lib/siteAvatar.js";
+import { defaultSiteAvatarUrl, fetchSiteProfile, onAvatarUpdated } from "../lib/siteAvatar.js";
 import { usePlaylistAudio } from "../lib/usePlaylistAudio.js";
 import VisitorNetworkBadge from "./VisitorNetworkBadge";
 import WeatherBadge from "./WeatherBadge";
@@ -33,7 +33,7 @@ const DRAWER_MS = 220;
 const MAIN_ASSET_BASE = cosAsset(
   "AI%E8%87%AA%E5%8A%A8%E5%8C%96%E5%8D%9A%E5%AE%A2%E5%9B%BE%E7%89%87/main"
 );
-const logoSrc = `${MAIN_ASSET_BASE}/img/logo.png`;
+const logoSrc = defaultSiteAvatarUrl;
 const loopAudioSrc = `${MAIN_ASSET_BASE}/audio/loop.mp3`;
 
 const getNavTheme = (pathname) => {

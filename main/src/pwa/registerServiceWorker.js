@@ -1,4 +1,4 @@
-export const APP_PWA_HOSTNAME = "app.taozhiyy.top";
+export const APP_PWA_HOSTNAME = "app.miku.coffee";
 
 export function getServiceWorkerUrl() {
   return "/sw.js";

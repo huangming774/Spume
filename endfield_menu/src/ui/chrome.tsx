@@ -34,12 +34,55 @@ export function CloseButton() {
   );
 }
 
+type NetMeta = { latencyMs: number | null; uid: string };
+
+let healthMetaPromise: Promise<NetMeta> | null = null;
+
+function readHealthMeta(): Promise<NetMeta> {
+  if (healthMetaPromise) return healthMetaPromise;
+  const started = typeof performance !== "undefined" ? performance.now() : Date.now();
+  healthMetaPromise = fetch("/api/v1/health", {
+    headers: { Accept: "application/json" },
+    cache: "no-store",
+  })
+    .then(async (res) => {
+      const elapsed = Math.max(
+        1,
+        Math.round((typeof performance !== "undefined" ? performance.now() : Date.now()) - started),
+      );
+      if (!res.ok) {
+        healthMetaPromise = null;
+        return { latencyMs: null, uid: "" };
+      }
+      const body = await res.json();
+      const uid = typeof body?.uid === "string" ? body.uid.trim() : String(body?.uid ?? "");
+      return { latencyMs: elapsed, uid };
+    })
+    .catch(() => {
+      healthMetaPromise = null;
+      return { latencyMs: null, uid: "" };
+    });
+  return healthMetaPromise;
+}
+
 export function NetInfo() {
+  const [meta, setMeta] = useState<NetMeta>({ latencyMs: null, uid: "" });
+
+  useEffect(() => {
+    let cancelled = false;
+    readHealthMeta().then((next) => {
+      if (!cancelled) setMeta(next);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   return (
     <div className="net">
       <IconSignal />
-      <span>82ms</span>
-      <span>UID: 1061280173</span>
+      <span>{meta.latencyMs !== null ? `${meta.latencyMs}ms` : "--ms"}</span>
+      {meta.uid ? <span>UID: {meta.uid}</span> : null}
     </div>
   );
 }
@@ -53,29 +96,19 @@ const EMPTY_PROFILE: SiteProfile = { avatar: "", displayName: "", uid: "" };
 
 async function readSiteProfile(): Promise<SiteProfile> {
   try {
-    const res = await fetch("/api/site/avatar", {
-      headers: { Accept: "application/json" },
-      cache: "no-store",
-    });
-    if (!res.ok) return EMPTY_PROFILE;
+    const [res, health] = await Promise.all([
+      fetch("/api/site/avatar", {
+        headers: { Accept: "application/json" },
+        cache: "no-store",
+      }),
+      readHealthMeta(),
+    ]);
+    if (!res.ok) return { ...EMPTY_PROFILE, uid: health.uid };
     const data = await res.json();
     const avatar = typeof data?.avatar === "string" ? data.avatar.trim() : "";
     const displayName = typeof data?.displayName === "string" ? data.displayName.trim() : "";
     const validAvatar = /^https?:\/\//.test(avatar) ? avatar : "";
-    let uid = "";
-    try {
-      const health = await fetch("/api/v1/health", {
-        headers: { Accept: "application/json" },
-        cache: "no-store",
-      });
-      if (health.ok) {
-        const body = await health.json();
-        uid = typeof body?.uid === "string" ? body.uid.trim() : String(body?.uid ?? "");
-      }
-    } catch {
-      uid = "";
-    }
-    return { avatar: validAvatar, displayName, uid };
+    return { avatar: validAvatar, displayName, uid: health.uid };
   } catch {
     return EMPTY_PROFILE;
   }

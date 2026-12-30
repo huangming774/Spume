@@ -86,9 +86,9 @@ mod tests {
     fn presign_is_a_signed_r2_put() {
         let cfg = crate::config::Config::for_test();
         let url = presign_put(&cfg, "uploads/a.webp", 600);
-        assert!(
-            url.starts_with("https://account.r2.cloudflarestorage.com/taozhiyy/uploads/a.webp?")
-        );
+        assert!(url.starts_with(
+            "https://account.r2.cloudflarestorage.com/rustblog/uploads/a.webp?"
+        ));
         assert!(url.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
         assert!(url.contains("X-Amz-Signature="));
         let signature = url.split("X-Amz-Signature=").nth(1).unwrap();
