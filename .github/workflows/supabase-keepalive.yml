@@ -1,17 +1,18 @@
-name: Supabase Keep-Alive
+name: Database Keep-Alive (Supabase & Zilliz)
 
 on:
   schedule:
-    # 每天 UTC 02:00（北京时间 10:00）运行一次，防止 Supabase 免费版因 7 天无活动自动暂停
+    # 每天 UTC 02:00（北京时间 10:00）运行一次，防止 Supabase / Zilliz 免费版因 7 天无活动自动暂停
     - cron: "0 2 * * *"
   workflow_dispatch:
 
 concurrency:
-  group: supabase-keepalive
+  group: database-keepalive
   cancel-in-progress: false
 
 jobs:
-  keepalive:
+  supabase:
+    name: Keep Supabase alive
     runs-on: ubuntu-latest
     timeout-minutes: 5
 
@@ -33,10 +34,60 @@ jobs:
       - name: Direct Postgres SELECT 1 (optional, when DATABASE_URL secret is set)
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
-        if: env.DATABASE_URL != ''
+        if: always() && env.DATABASE_URL != ''
         run: |
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq postgresql-client >/dev/null
           psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c "SELECT 1 AS keepalive;"
           echo "OK: direct Postgres keep-alive succeeded"
+
+  zilliz:
+    name: Keep Zilliz alive
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Trigger real BM25 search via API (hits Zilliz /v2/vectordb/entities/search)
+        run: |
+          set -euo pipefail
+          URL="https://www.miku.coffee/api/v1/search?q=blog&limit=1"
+          echo "Requesting $URL ..."
+          BODY="$(curl -fsS --max-time 20 "$URL")"
+          CONFIGURED="$(echo "$BODY" | jq -r '.configured // false')"
+          COUNT="$(echo "$BODY" | jq -r '(.items // []) | length')"
+          echo "configured=$CONFIGURED items=$COUNT"
+          if [ "$CONFIGURED" != "true" ]; then
+            echo "::error::Zilliz search is not configured (configured=$CONFIGURED)"
+            exit 1
+          fi
+          echo "OK: Zilliz search keep-alive succeeded"
+
+      - name: Direct Zilliz BM25 search (optional, when ZILLIZ_URI & ZILLIZ_TOKEN secrets are set)
+        env:
+          ZILLIZ_URI: ${{ secrets.ZILLIZ_URI }}
+          ZILLIZ_TOKEN: ${{ secrets.ZILLIZ_TOKEN }}
+          ZILLIZ_COLLECTION: ${{ secrets.ZILLIZ_COLLECTION }}
+        if: always() && env.ZILLIZ_URI != '' && env.ZILLIZ_TOKEN != ''
+        run: |
+          set -euo pipefail
+          COLLECTION="${ZILLIZ_COLLECTION:-taozhiyy_search}"
+          ENDPOINT="${ZILLIZ_URI%/}/v2/vectordb/entities/search"
+          PAYLOAD="$(jq -nc --arg col "$COLLECTION" '{
+            collectionName: $col,
+            data: ["blog"],
+            annsField: "sparse",
+            limit: 1,
+            outputFields: ["id"],
+            searchParams: {metric_type: "BM25", params: {}}
+          }')"
+          BODY="$(curl -fsS --max-time 20 -X POST "$ENDPOINT" \
+            -H "Authorization: Bearer $ZILLIZ_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d "$PAYLOAD")"
+          CODE="$(echo "$BODY" | jq -r '.code // -1')"
+          if [ "$CODE" != "0" ]; then
+            echo "::error::Zilliz direct search failed: $BODY"
+            exit 1
+          fi
+          echo "OK: direct Zilliz keep-alive succeeded (collection=$COLLECTION)"
