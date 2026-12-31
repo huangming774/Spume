@@ -43,9 +43,9 @@ async function storeImage(file, kind) {
   return url;
 }
 
-export function ArticleLibrary() {
-  const { items: articles } = useEntries("article");
-  const { items: journals } = useEntries("journal");
+export function ArticleLibrary({ active }) {
+  const { items: articles } = useEntries("article", active);
+  const { items: journals } = useEntries("journal", active);
   const blogItems = articles.map((item) => ({
     id: item.id,
     kind: "article",
@@ -67,7 +67,7 @@ export function ArticleLibrary() {
     setError("");
     try {
       await deleteOwnerEntry(item.id, item.kind);
-      notifyEntriesChanged();
+      notifyEntriesChanged(item.kind);
     } catch (cause) {
       setError(cause.message || "删除失败");
     } finally {
@@ -87,8 +87,8 @@ export function ArticleLibrary() {
   );
 }
 
-export function GalleryLibrary() {
-  const { items: stored } = useEntries("gallery");
+export function GalleryLibrary({ active }) {
+  const { items: stored } = useEntries("gallery", active);
   const items = stored.map((item) => ({
     id: item.id,
     kind: "gallery",
@@ -104,7 +104,7 @@ export function GalleryLibrary() {
     setError("");
     try {
       await deleteOwnerEntry(item.id, "gallery");
-      notifyEntriesChanged();
+      notifyEntriesChanged("gallery");
     } catch (cause) {
       setError(cause.message || "相册图片删除失败");
     } finally {
@@ -123,8 +123,8 @@ export function GalleryLibrary() {
   );
 }
 
-export function MomentLibrary() {
-  const { items: stored } = useEntries("moment");
+export function MomentLibrary({ active }) {
+  const { items: stored } = useEntries("moment", active);
   const items = stored.map((item) => ({
     id: item.id,
     kind: "moment",
@@ -140,7 +140,7 @@ export function MomentLibrary() {
     setError("");
     try {
       await deleteOwnerEntry(item.id, "moment");
-      notifyEntriesChanged();
+      notifyEntriesChanged("moment");
     } catch (cause) {
       setError(cause.message || "碎语删除失败");
     } finally {
@@ -159,8 +159,8 @@ export function MomentLibrary() {
   );
 }
 
-export function AboutPanel() {
-  const { items: stored } = useEntries("about");
+export function AboutPanel({ active }) {
+  const { items: stored } = useEntries("about", active);
   const items = stored.map((entry) => ({ id: entry.id, label: entry.title, viewTo: "/about" }));
   const [title, setTitle] = useState("");
   const [text, setText] = useState("");
@@ -190,7 +190,7 @@ export function AboutPanel() {
     setError("");
     try {
       await publishOwnerAbout({ title, text, image });
-      notifyEntriesChanged();
+      notifyEntriesChanged("about");
       setNotice("已写入关于我。正文在数据库，图片地址指向 S3。");
       setTitle("");
       setText("");
@@ -208,7 +208,7 @@ export function AboutPanel() {
     setError("");
     try {
       await deleteOwnerEntry(item.id, "about");
-      notifyEntriesChanged();
+      notifyEntriesChanged("about");
     } catch (cause) {
       setError(cause.message || "关于我删除失败");
     } finally {
@@ -252,8 +252,8 @@ export function AboutPanel() {
   );
 }
 
-export function BiliPanel() {
-  const { items: stored } = useEntries("bili");
+export function BiliPanel({ active }) {
+  const { items: stored } = useEntries("bili", active);
   const items = stored.map((video) => ({ id: video.id, label: video.title, viewTo: "/bili" }));
   const [bvid, setBvid] = useState("");
   const [title, setTitle] = useState("");
@@ -285,7 +285,7 @@ export function BiliPanel() {
     setError("");
     try {
       await publishOwnerBili({ bvid, title, description, cover, duration });
-      notifyEntriesChanged();
+      notifyEntriesChanged("bili");
       setNotice("已写入哔哩视频列表。");
       setBvid("");
       setTitle("");
@@ -305,7 +305,7 @@ export function BiliPanel() {
     setError("");
     try {
       await deleteOwnerEntry(item.id, "bili");
-      notifyEntriesChanged();
+      notifyEntriesChanged("bili");
     } catch (cause) {
       setError(cause.message || "哔哩视频删除失败");
     } finally {
@@ -357,8 +357,8 @@ export function BiliPanel() {
   );
 }
 
-export function ProjectPanel() {
-  const { items: stored } = useEntries("project");
+export function ProjectPanel({ active }) {
+  const { items: stored } = useEntries("project", active);
   const items = stored.map((project) => ({
     id: project.id,
     label: project.title,
@@ -394,7 +394,7 @@ export function ProjectPanel() {
     setError("");
     try {
       await publishOwnerProject({ title, summary, cover, url, tags });
-      notifyEntriesChanged();
+      notifyEntriesChanged("project");
       setNotice("已写入星空馆。简介在数据库，封面地址指向 S3。");
       setTitle("");
       setSummary("");
@@ -414,7 +414,7 @@ export function ProjectPanel() {
     setError("");
     try {
       await deleteOwnerEntry(item.id, "project");
-      notifyEntriesChanged();
+      notifyEntriesChanged("project");
     } catch (cause) {
       setError(cause.message || "星空馆项目删除失败");
     } finally {
@@ -466,8 +466,8 @@ export function ProjectPanel() {
   );
 }
 
-export function FriendLibrary() {
-  const { items: stored } = useEntries("friend");
+export function FriendLibrary({ active }) {
+  const { items: stored } = useEntries("friend", active);
   const items = stored.map((entry) => ({
     id: entry.id,
     label: `${entry.title} · ${entry.extra?.url || ""}`,
@@ -482,7 +482,7 @@ export function FriendLibrary() {
     setError("");
     try {
       await deleteOwnerEntry(item.id, "friend");
-      notifyEntriesChanged();
+      notifyEntriesChanged("friend");
     } catch (cause) {
       setError(cause.message || "友链删除失败");
     } finally {

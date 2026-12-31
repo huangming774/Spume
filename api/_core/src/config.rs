@@ -35,6 +35,8 @@ pub struct Config {
     pub r2_public_base: String,
     pub redis_url: String,
     pub redis_token: String,
+    /// 旧部署切换日兼容。所有实例切换并跨过北京时间零点后即可关闭。
+    pub import_redis_quota: bool,
     /// Zilliz Cloud 集群公共 REST 端点，例如 `https://xxxx.zillizcloud.com`。
     pub vector_uri: String,
     /// Zilliz Cloud API Key，REST 调用走 `Authorization: Bearer`。
@@ -60,6 +62,8 @@ pub struct Config {
     pub smtp_from: String,
     /// 仓库根目录。空字符串时从当前目录逐级向上寻找 `blog/source/_posts`。
     pub content_root: String,
+    /// 仅显式配置才清理旧日配额；不影响日统计和审计日志。
+    pub quota_retention_days: Option<u32>,
     /// 主留言区是否接受新留言。友链分区不受这个开关影响。
     pub guestbook_main_posts: bool,
     /// 手动同步口令。空字符串时只接受站长会话。
@@ -147,6 +151,7 @@ impl Config {
                 .to_string(),
             redis_url: env("UPSTASH_REDIS_REST_URL", ""),
             redis_token: env("UPSTASH_REDIS_REST_TOKEN", ""),
+            import_redis_quota: env("ACG_IMPORT_REDIS_QUOTA", "true") != "false",
             vector_uri: env("ZILLIZ_URI", ""),
             vector_token: env_first(&["ZILLIZ_TOKEN", "ZILLIZ_API_KEY"]),
             vector_collection: env("ZILLIZ_COLLECTION", "taozhiyy_search"),
@@ -168,6 +173,10 @@ impl Config {
             smtp_pass: env("SMTP_PASS", ""),
             smtp_from: env("SMTP_FROM", ""),
             content_root: env("ACG_CONTENT_ROOT", ""),
+            quota_retention_days: env("ACG_QUOTA_RETENTION_DAYS", "")
+                .parse::<u32>()
+                .ok()
+                .filter(|days| (30..=3650).contains(days)),
             guestbook_main_posts: crate::guestbook::posts_enabled(
                 &std::env::var("GUESTBOOK_MAIN_POSTS_ENABLED").unwrap_or_default(),
             ),
@@ -208,6 +217,7 @@ impl Config {
             r2_public_base: "https://fs.964643.xyz".into(),
             redis_url: String::new(),
             redis_token: String::new(),
+            import_redis_quota: true,
             vector_uri: String::new(),
             vector_token: String::new(),
             vector_collection: "taozhiyy_search".into(),
@@ -227,6 +237,7 @@ impl Config {
             smtp_pass: String::new(),
             smtp_from: String::new(),
             content_root: String::new(),
+            quota_retention_days: None,
             guestbook_main_posts: true,
             sync_trigger_token: String::new(),
             timeouts: Timeouts::for_test(),

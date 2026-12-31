@@ -106,19 +106,33 @@ pub fn creators(raw: &str) -> Result<Vec<Creator>, FeedError> {
     Ok(parsed)
 }
 
-/// 拉取配置里的 UP 最新投稿并写入 `radar_feed`。
+/// 先完成上游请求再写库，不在等待网络时占用连接。
 pub async fn sync_radar(state: &AppState, now: DateTime<Utc>) -> Result<RadarReport, FeedError> {
     let pool = state.db.as_ref().ok_or(FeedError::NoDatabase)?;
     let list = creators(&state.cfg.radar_creators)?;
-    let mut saved = 0usize;
+    let mut received = std::collections::BTreeMap::new();
     let mut failed = Vec::new();
     for creator in &list {
         match fetch_latest(state, &creator.uid).await {
-            Ok(post) => match save_radar(pool, creator, &post, now).await {
-                Ok(()) => saved += 1,
-                Err(error) => failed.push(format!("{}: {error}", creator.name)),
-            },
+            Ok(post) => {
+                received.insert(&creator.uid, (creator, post));
+            }
             Err(error) => failed.push(format!("{}: {error}", creator.name)),
+        }
+    }
+    let received: Vec<_> = received.into_values().collect();
+    let mut saved = 0;
+    for chunk in received.chunks(500) {
+        if save_radar(pool, chunk, now).await.is_ok() {
+            saved += chunk.len();
+        } else {
+            // 单条坏数据不应阻断其他 UP 的更新。
+            for item in chunk {
+                match save_radar(pool, std::slice::from_ref(item), now).await {
+                    Ok(()) => saved += 1,
+                    Err(error) => failed.push(format!("{}: {error}", item.0.name)),
+                }
+            }
         }
     }
     if saved > 0 {
@@ -135,121 +149,97 @@ pub async fn sync_radar(state: &AppState, now: DateTime<Utc>) -> Result<RadarRep
     Ok(RadarReport { saved, failed })
 }
 
-/// 拉取站长追番列表并整表替换。空列表保留原来的缓存。
+/// 拉取站长追番快照。空列表保留原来的缓存。
 pub async fn sync_bangumi(state: &AppState) -> Result<usize, FeedError> {
     let pool = state.db.as_ref().ok_or(FeedError::NoDatabase)?;
     let rows = fetch_bangumi(state).await?;
+    save_bangumi(pool, &rows)
+        .await
+        .map_err(|error| FeedError::Database(error.to_string()))
+}
+
+async fn save_bangumi(pool: &sqlx::PgPool, rows: &[BangumiItem]) -> Result<usize, sqlx::Error> {
     if rows.is_empty() {
         return Ok(0);
     }
-    let mut tx = pool
-        .begin()
-        .await
-        .map_err(|error| FeedError::Database(error.to_string()))?;
-    sqlx::query("DELETE FROM bangumi_items")
+    let unique: std::collections::BTreeMap<_, _> =
+        rows.iter().map(|item| (item.id.as_str(), item)).collect();
+    let ids: Vec<_> = unique.keys().copied().collect();
+    let rows: Vec<_> = unique.into_values().collect();
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(190232, 3)")
         .execute(&mut *tx)
-        .await
-        .map_err(|error| FeedError::Database(error.to_string()))?;
-    for row in &rows {
-        sqlx::query(
-            "INSERT INTO bangumi_items (id, title, watched, total, latest_episode, cover_path, link_url) VALUES ($1, $2, $3, $4, $5, $6, $7)",
-        )
-        .bind(&row.id)
-        .bind(&row.title)
-        .bind(row.watched)
-        .bind(row.total)
-        .bind(row.latest_episode)
-        .bind(&row.cover)
-        .bind(&row.link)
-        .execute(&mut *tx)
-        .await
-        .map_err(|error| FeedError::Database(error.to_string()))?;
+        .await?;
+    for chunk in rows.chunks(500) {
+        let mut batch = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+            "INSERT INTO bangumi_items AS b
+                (id, title, watched, total, latest_episode, cover_path, link_url) ",
+        );
+        batch.push_values(chunk, |mut row, item| {
+            row.push_bind(&item.id)
+                .push_bind(&item.title)
+                .push_bind(item.watched)
+                .push_bind(item.total)
+                .push_bind(item.latest_episode)
+                .push_bind(&item.cover)
+                .push_bind(&item.link);
+        });
+        batch.push(
+            " ON CONFLICT (id) DO UPDATE SET
+              title = EXCLUDED.title, watched = EXCLUDED.watched, total = EXCLUDED.total,
+              latest_episode = EXCLUDED.latest_episode, cover_path = EXCLUDED.cover_path,
+              link_url = EXCLUDED.link_url, updated_at = now()
+              WHERE (b.title,b.watched,b.total,b.latest_episode,b.cover_path,b.link_url)
+              IS DISTINCT FROM (EXCLUDED.title,EXCLUDED.watched,EXCLUDED.total,
+                                EXCLUDED.latest_episode,EXCLUDED.cover_path,EXCLUDED.link_url)",
+        );
+        batch.build().execute(&mut *tx).await?;
     }
-    tx.commit()
-        .await
-        .map_err(|error| FeedError::Database(error.to_string()))?;
-    Ok(rows.len())
+    sqlx::query("DELETE FROM bangumi_items WHERE NOT (id = ANY($1))")
+        .bind(&ids)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(ids.len())
 }
 
 /// 表是空的时候写入 Go 版那组占位番剧和雷达。同步到真实数据后会被替换。
 pub async fn seed_defaults(pool: &sqlx::PgPool) -> Result<(bool, bool), sqlx::Error> {
+    let (has_shows, has_radar): (bool, bool) = sqlx::query_as(
+        "SELECT EXISTS(SELECT 1 FROM bangumi_items), EXISTS(SELECT 1 FROM radar_feed)",
+    )
+    .fetch_one(pool)
+    .await?;
     let mut bangumi_seeded = false;
     let mut radar_seeded = false;
-    let bangumi_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM bangumi_items")
-        .fetch_one(pool)
-        .await?;
-    if bangumi_count == 0 {
-        for (id, title, watched, total, latest) in [
-            ("b1", "A Certain Scientific Railgun", 12, 24, 24),
-            ("b2", "Healing Sketchbook", 8, 12, 10),
-            ("b3", "Chronicles of Creation", 3, 13, 7),
-            ("b4", "Reimu Garden", 6, 12, 9),
-        ] {
-            sqlx::query(
-                "INSERT INTO bangumi_items (id, title, watched, total, latest_episode) VALUES ($1, $2, $3, $4, $5)",
-            )
-            .bind(id)
-            .bind(title)
-            .bind(watched)
-            .bind(total)
-            .bind(latest)
-            .execute(pool)
-            .await?;
-        }
-        bangumi_seeded = true;
+    if !has_shows {
+        bangumi_seeded = sqlx::query(
+            "INSERT INTO bangumi_items (id, title, watched, total, latest_episode)
+             SELECT * FROM (VALUES
+                ('b1','A Certain Scientific Railgun',12,24,24),
+                ('b2','Healing Sketchbook',8,12,10),
+                ('b3','Chronicles of Creation',3,13,7),
+                ('b4','Reimu Garden',6,12,9)
+             ) AS defaults WHERE NOT EXISTS(SELECT 1 FROM bangumi_items)
+             ON CONFLICT (id) DO NOTHING",
+        )
+        .execute(pool)
+        .await?
+        .rows_affected()
+            > 0;
     }
-    let radar_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM radar_feed")
-        .fetch_one(pool)
-        .await?;
-    if radar_count == 0 {
-        let now = Utc::now();
-        for (id, uid, name, text, is_new, hours) in [
-            (
-                "seed_r1",
-                "seed_tech_lullaby",
-                "UP · TechLullaby",
-                "Posted a calm devlog with a fresh cover — worth a peek tonight.",
-                true,
-                2,
-            ),
-            (
-                "seed_r2",
-                "seed_systems_garden",
-                "UP · SystemsGarden",
-                "New video: stream caches, latency tuning, no ads.",
-                false,
-                26,
-            ),
-            (
-                "seed_r3",
-                "seed_mythic_coder",
-                "UP · MythicCoder",
-                "Radar sync: 3 creators added to the watch list.",
-                true,
-                5,
-            ),
-            (
-                "seed_r4",
-                "seed_calm_canvas",
-                "UP · CalmCanvas",
-                "Mobile grid polish for ACG navigation cards.",
-                false,
-                48,
-            ),
-        ] {
-            sqlx::query(
-                "INSERT INTO radar_feed (id, up_uid, creator_name, latest_text, link_url, is_new, published_at) VALUES ($1, $2, $3, $4, 'https://space.bilibili.com/', $5, $6)",
-            )
-            .bind(id)
-            .bind(uid)
-            .bind(name)
-            .bind(text)
-            .bind(is_new)
-            .bind(now - chrono::Duration::hours(hours))
-            .execute(pool)
-            .await?;
-        }
-        radar_seeded = true;
+    if !has_radar {
+        radar_seeded = sqlx::query(
+            "INSERT INTO radar_feed (id, up_uid, creator_name, latest_text, link_url, is_new, published_at)
+             SELECT id, uid, name, body, 'https://space.bilibili.com/', fresh, now() - age
+             FROM (VALUES
+                ('seed_r1','seed_tech_lullaby','UP · TechLullaby','Posted a calm devlog with a fresh cover — worth a peek tonight.',true,interval '2 hours'),
+                ('seed_r2','seed_systems_garden','UP · SystemsGarden','New video: stream caches, latency tuning, no ads.',false,interval '26 hours'),
+                ('seed_r3','seed_mythic_coder','UP · MythicCoder','Radar sync: 3 creators added to the watch list.',true,interval '5 hours'),
+                ('seed_r4','seed_calm_canvas','UP · CalmCanvas','Mobile grid polish for ACG navigation cards.',false,interval '48 hours')
+             ) AS defaults(id,uid,name,body,fresh,age) WHERE NOT EXISTS(SELECT 1 FROM radar_feed)
+             ON CONFLICT (id) DO NOTHING",
+        ).execute(pool).await?.rows_affected() > 0;
     }
     Ok((bangumi_seeded, radar_seeded))
 }
@@ -434,29 +424,94 @@ fn text<'a>(value: Option<&'a Value>, key: &str) -> &'a str {
 
 async fn save_radar(
     pool: &sqlx::PgPool,
-    creator: &Creator,
-    post: &LatestPost,
+    rows: &[(&Creator, LatestPost)],
     now: DateTime<Utc>,
-) -> Result<(), FeedError> {
-    let id = format!("r_{}", creator.uid);
-    let name = format!("UP · {}", creator.name);
-    sqlx::query(
-        "INSERT INTO radar_feed (id, up_uid, creator_name, latest_text, cover_path, link_url, is_new, published_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())
-         ON CONFLICT (id) DO UPDATE SET creator_name = EXCLUDED.creator_name, latest_text = EXCLUDED.latest_text, cover_path = EXCLUDED.cover_path, link_url = EXCLUDED.link_url, is_new = EXCLUDED.is_new, published_at = EXCLUDED.published_at, updated_at = now()",
-    )
-    .bind(&id)
-    .bind(&creator.uid)
-    .bind(name)
-    .bind(&post.title)
-    .bind(&post.cover)
-    .bind(&post.link)
-    .bind(is_fresh(post.published_at, now))
-    .bind(post.published_at)
-    .execute(pool)
-    .await
-    .map_err(|error| FeedError::Database(error.to_string()))?;
+) -> Result<(), sqlx::Error> {
+    let mut batch = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+        "INSERT INTO radar_feed AS r
+            (id, up_uid, creator_name, latest_text, cover_path, link_url, is_new, published_at) ",
+    );
+    batch.push_values(rows, |mut row, (creator, post)| {
+        row.push_bind(format!("r_{}", creator.uid))
+            .push_bind(&creator.uid)
+            .push_bind(format!("UP · {}", creator.name))
+            .push_bind(&post.title)
+            .push_bind(&post.cover)
+            .push_bind(&post.link)
+            .push_bind(is_fresh(post.published_at, now))
+            .push_bind(post.published_at);
+    });
+    batch.push(
+        " ON CONFLICT (id) DO UPDATE SET creator_name = EXCLUDED.creator_name,
+          latest_text = EXCLUDED.latest_text, cover_path = EXCLUDED.cover_path,
+          link_url = EXCLUDED.link_url, is_new = EXCLUDED.is_new,
+          published_at = EXCLUDED.published_at, updated_at = now()
+          WHERE (r.creator_name,r.latest_text,r.cover_path,r.link_url,r.is_new,r.published_at)
+          IS DISTINCT FROM (EXCLUDED.creator_name,EXCLUDED.latest_text,EXCLUDED.cover_path,
+                            EXCLUDED.link_url,EXCLUDED.is_new,EXCLUDED.published_at)",
+    );
+    batch.build().execute(pool).await?;
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) async fn check_snapshot(pool: &sqlx::PgPool) {
+    let (a, b) = tokio::join!(seed_defaults(pool), seed_defaults(pool));
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert!(a.0 ^ b.0);
+    assert!(a.1 ^ b.1);
+    assert_eq!(seed_defaults(pool).await.unwrap(), (false, false));
+    let rows = parse_bangumi(&serde_json::json!({"code":0,"data":{"list":[
+        {"season_id":1,"title":"old"}, {"season_id":2,"title":"keep"},
+        {"season_id":1,"title":"new"}
+    ]}}))
+    .unwrap();
+    assert_eq!(save_bangumi(pool, &rows).await.unwrap(), 2);
+    let snapshot = || {
+        sqlx::query_as::<_, (String, DateTime<Utc>)>(
+            "SELECT title, updated_at FROM bangumi_items ORDER BY id",
+        )
+        .fetch_all(pool)
+    };
+    let first = snapshot().await.unwrap();
+    assert_eq!(first.len(), 2);
+    assert_eq!(first[0].0, "new");
+    save_bangumi(pool, &rows).await.unwrap();
+    assert_eq!(save_bangumi(pool, &[]).await.unwrap(), 0);
+    assert_eq!(snapshot().await.unwrap(), first);
+    save_bangumi(pool, &rows[..1]).await.unwrap();
+    let last = snapshot().await.unwrap();
+    assert_eq!(last.len(), 1);
+    assert_eq!(last[0].0, "old");
+
+    let now = Utc::now();
+    let list = creators("123:one,124:two").unwrap();
+    let posts: Vec<_> = list
+        .iter()
+        .map(|c| {
+            (
+                c,
+                LatestPost {
+                    title: "post".into(),
+                    cover: String::new(),
+                    link: String::new(),
+                    published_at: now,
+                },
+            )
+        })
+        .collect();
+    save_radar(pool, &posts, now).await.unwrap();
+    let fresh = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM radar_feed WHERE up_uid IN ('123','124') AND is_new",
+        )
+        .fetch_one(pool)
+    };
+    assert_eq!(fresh().await.unwrap(), 2);
+    save_radar(pool, &posts[..1], now + chrono::Duration::hours(25))
+        .await
+        .unwrap();
+    assert_eq!(fresh().await.unwrap(), 1);
 }
 
 fn episode(title: &str, index_show: &str) -> i32 {

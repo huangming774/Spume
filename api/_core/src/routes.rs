@@ -94,6 +94,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/site/stats", get(site_stats))
         .route("/api/content", get(content_recent))
         .route("/api/content/{kind}", get(content_list))
+        .route("/api/content/{kind}/{id}", get(content_detail))
         .route("/api/owner/status", get(owner_status))
         .route("/api/owner/emails", get(owner_emails))
         .route(
@@ -1436,7 +1437,8 @@ async fn guestbook_rate(
     let day_start = now.date_naive().and_time(chrono::NaiveTime::MIN).and_utc();
     let counts = if let Some(user_id) = user_id {
         sqlx::query_as::<_, (i64, i64)>(
-            "SELECT (SELECT COUNT(*) FROM guestbook_messages WHERE user_id = $1 AND created_at >= $2), (SELECT COUNT(*) FROM guestbook_messages WHERE user_id = $1 AND created_at >= $3)",
+            "SELECT COUNT(*) FILTER (WHERE created_at >= $2), COUNT(*) FILTER (WHERE created_at >= $3)
+             FROM guestbook_messages WHERE user_id = $1 AND created_at >= LEAST($2, $3)",
         )
         .bind(user_id)
         .bind(hour_ago)
@@ -1446,7 +1448,9 @@ async fn guestbook_rate(
         .map(|counts| (counts, 10_i64, 30_i64))
     } else {
         sqlx::query_as::<_, (i64, i64)>(
-            "SELECT (SELECT COUNT(*) FROM guestbook_messages WHERE ip_hash = $1 AND user_agent_hash = $2 AND is_login_user = false AND created_at >= $3), (SELECT COUNT(*) FROM guestbook_messages WHERE ip_hash = $1 AND user_agent_hash = $2 AND is_login_user = false AND created_at >= $4)",
+            "SELECT COUNT(*) FILTER (WHERE created_at >= $3), COUNT(*) FILTER (WHERE created_at >= $4)
+             FROM guestbook_messages WHERE ip_hash = $1 AND user_agent_hash = $2
+               AND is_login_user = false AND created_at >= LEAST($3, $4)",
         )
         .bind(ip_hash)
         .bind(user_agent_hash)
@@ -1481,9 +1485,10 @@ async fn guestbook_duplicate(
     content_hash: &str,
 ) -> Result<(), Box<Response>> {
     let since = Utc::now() - chrono::Duration::seconds(60);
-    let count = if let Some(user_id) = user_id {
-        sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM guestbook_messages WHERE user_id = $1 AND content_hash = $2 AND created_at >= $3",
+    let duplicate = if let Some(user_id) = user_id {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM guestbook_messages
+             WHERE user_id = $1 AND content_hash = $2 AND created_at >= $3)",
         )
         .bind(user_id)
         .bind(content_hash)
@@ -1491,8 +1496,9 @@ async fn guestbook_duplicate(
         .fetch_one(pool)
         .await
     } else {
-        sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM guestbook_messages WHERE ip_hash = $1 AND content_hash = $2 AND is_login_user = false AND created_at >= $3",
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM guestbook_messages
+             WHERE ip_hash = $1 AND content_hash = $2 AND is_login_user = false AND created_at >= $3)",
         )
         .bind(ip_hash)
         .bind(content_hash)
@@ -1500,9 +1506,9 @@ async fn guestbook_duplicate(
         .fetch_one(pool)
         .await
     };
-    match count {
-        Ok(0) => Ok(()),
-        Ok(_) => Err(Box::new(fail(
+    match duplicate {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(Box::new(fail(
             StatusCode::TOO_MANY_REQUESTS,
             "RATE_LIMITED",
             "相同内容提交太快啦，稍后再试试～",
@@ -1775,7 +1781,7 @@ struct HotQuery {
     kind: Option<String>,
 }
 
-/// 本周热门：周榜 Top6 关联标题/封面。未配 Redis 时 configured=false。
+/// 本周热门：只查周榜 Top6 所需的标题，不读取整栏正文。
 async fn client_hot(State(state): State<AppState>, Query(query): Query<HotQuery>) -> Response {
     let kind = match query.kind.as_deref() {
         Some("journal") => "journal",
@@ -1786,22 +1792,48 @@ async fn client_hot(State(state): State<AppState>, Query(query): Query<HotQuery>
     }
     let key = crate::cache::week_key(&format!("views:{kind}"));
     let top = crate::cache::ztop(&state, &key, 6).await;
-    let mut items = Vec::new();
-    if let Some(pool) = state.db.as_ref() {
-        if let Ok(entries) = crate::site_store::list(pool, kind).await {
-            for (id, views) in top {
-                if let Some(entry) = entries.iter().find(|e| e.id.to_string() == id) {
-                    items.push(json!({
-                        "id": entry.id,
-                        "title": entry.title,
-                        "views": views as i64,
-                        "url": if kind == "journal" { format!("/build/post/{}", entry.id) } else { format!("/blog/{}", entry.id) },
-                    }));
-                }
-            }
-        }
-    }
+    let items = match &state.db {
+        Some(pool) => match hot_items(pool, kind, top).await {
+            Ok(items) => items,
+            Err(error) => return query_failed(&error),
+        },
+        None => Vec::new(),
+    };
     Json(json!({"configured": true, "items": items})).into_response()
+}
+
+async fn hot_items(
+    pool: &sqlx::PgPool,
+    kind: &str,
+    top: Vec<(String, f64)>,
+) -> Result<Vec<Value>, sqlx::Error> {
+    let ranked: Vec<_> = top
+        .into_iter()
+        .filter_map(|(raw, views)| {
+            let id = raw.parse::<i64>().ok()?;
+            (id > 0 && id.to_string() == raw).then_some((id, views))
+        })
+        .collect();
+    if ranked.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<_> = ranked.iter().map(|item| item.0).collect();
+    let titles = sqlx::query_as::<_, (i64, String)>(
+        "SELECT id, title FROM site_entries WHERE kind = $1 AND id = ANY($2::bigint[])",
+    )
+    .bind(kind)
+    .bind(&ids)
+    .fetch_all(pool)
+    .await?;
+    let prefix = if kind == "journal" {
+        "/build/post"
+    } else {
+        "/blog"
+    };
+    Ok(ranked.into_iter().filter_map(|(id, views)| {
+        let (_, title) = titles.iter().find(|row| row.0 == id)?;
+        Some(json!({"id": id, "title": title, "views": views as i64, "url": format!("{prefix}/{id}")}))
+    }).collect())
 }
 
 #[derive(Deserialize)]
@@ -2273,11 +2305,18 @@ async fn sync_radar(
 
 async fn chat_quota(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let user = session_user(&state, &headers).await;
-    let (limit, used) = match quota_of(&state, &headers, &user).await {
-        Ok(value) => value,
-        Err(response) => return *response,
+    let bucket =
+        crate::quota::Bucket::new(crate::quota::Kind::Chat, chat_quota_key(&user, &headers));
+    let limit = chat_daily_limit(&user);
+    let used = match bucket.used(&state).await {
+        Ok(used) => used,
+        Err(error) => return query_failed(&error),
     };
-    let mut body = quota_json(&state, &user, limit, used).await;
+    let fixed = match fixed_answer(&state, "").await {
+        Ok((enabled, _)) => enabled,
+        Err(_) => false,
+    };
+    let mut body = quota_json(&state, &user, limit, used, fixed);
     body["model"] = json!(crate::ai_model::cached_or_default(&state));
     body["models"] = json!(crate::ai_model::available_models(&state).await);
     Json(body).into_response()
@@ -2319,11 +2358,6 @@ async fn chat_post(
     if let Err(response) = admit(&state, &headers, &state.chat_gate, "chat", 20).await {
         return *response;
     }
-    let user = session_user(&state, &headers).await;
-    let (limit, used) = match quota_of(&state, &headers, &user).await {
-        Ok(value) => value,
-        Err(response) => return *response,
-    };
     let raw_message = body.message.unwrap_or_default();
     let message = raw_message.trim();
     if message.is_empty() {
@@ -2340,11 +2374,19 @@ async fn chat_post(
             "单次最多 2000 字哦",
         );
     }
-    let mut quota = quota_json(&state, &user, limit, used).await;
-    let answer = match fixed_answer(&state, message).await {
+    let user = session_user(&state, &headers).await;
+    let bucket =
+        crate::quota::Bucket::new(crate::quota::Kind::Chat, chat_quota_key(&user, &headers));
+    let limit = chat_daily_limit(&user);
+    let used = match bucket.used(&state).await {
+        Ok(used) => used,
+        Err(error) => return query_failed(&error),
+    };
+    let (fixed, answer) = match fixed_answer(&state, message).await {
         Ok(answer) => answer,
         Err(response) => return *response,
     };
+    let mut quota = quota_json(&state, &user, limit, used, fixed);
     if let Some((id, answer)) = answer {
         if let Err(response) = record_chat(&state, &user, ChatStat::Success).await {
             return *response;
@@ -2373,9 +2415,23 @@ async fn chat_post(
         quota["message"] = json!("今日提问次数用完啦，明天再来问我吧～");
         return (StatusCode::TOO_MANY_REQUESTS, Json(quota)).into_response();
     }
-    if let Err(response) = claim_chat_turn(&state, &headers, &user, limit).await {
-        return *response;
-    }
+    let reservation = match bucket.claim(&state, limit, used).await {
+        Ok(crate::quota::Claim::Granted(held)) => held,
+        Ok(crate::quota::Claim::Denied { used, too_fast }) => {
+            let stat = if too_fast {
+                ChatStat::RateDenied
+            } else {
+                ChatStat::QuotaDenied
+            };
+            if let Err(response) = record_chat(&state, &user, stat).await {
+                return *response;
+            }
+            quota["used"] = json!(used);
+            quota["remaining"] = json!(if limit < 0 { -1 } else { (limit - used).max(0) });
+            return quota_denied(quota, too_fast, "今日提问次数用完啦，明天再来问我吧～");
+        }
+        Err(error) => return query_failed(&error),
+    };
     let page = body.page_context.as_ref();
     let headings = page
         .and_then(|item| item.headings.as_ref())
@@ -2412,7 +2468,7 @@ async fn chat_post(
         .map(str::to_string);
     if let Some(chosen) = requested_model.as_deref() {
         if !crate::ai_model::is_allowed(&state, chosen).await {
-            release_chat_turn(&state, &headers, &user).await;
+            reservation.refund(&state).await;
             return fail(
                 StatusCode::BAD_REQUEST,
                 "INVALID_MODEL",
@@ -2443,7 +2499,7 @@ async fn chat_post(
         let sent = match sent {
             Ok(item) => item,
             Err(error) => {
-                release_chat_turn(&state, &headers, &user).await;
+                reservation.refund(&state).await;
                 if let Err(response) = record_chat(&state, &user, ChatStat::UpstreamError).await {
                     return *response;
                 }
@@ -2458,7 +2514,7 @@ async fn chat_post(
         // 403/404/429 是模型侧拒绝：自动模式换个模型重试；手动指定模型时直接提示切换。
         let model_rejected = matches!(status.as_u16(), 403 | 404 | 429);
         if pinned_model || !model_rejected || attempts >= 3 {
-            release_chat_turn(&state, &headers, &user).await;
+            reservation.refund(&state).await;
             if let Err(response) = record_chat(&state, &user, ChatStat::UpstreamError).await {
                 return *response;
             }
@@ -2490,7 +2546,7 @@ async fn chat_post(
     let payload = match response.json::<Value>().await {
         Ok(body) => body,
         Err(error) => {
-            release_chat_turn(&state, &headers, &user).await;
+            reservation.refund(&state).await;
             if let Err(response) = record_chat(&state, &user, ChatStat::UpstreamError).await {
                 return *response;
             }
@@ -2503,42 +2559,37 @@ async fn chat_post(
         .filter(|text| !text.trim().is_empty())
         .map(str::to_string)
     else {
-        release_chat_turn(&state, &headers, &user).await;
+        reservation.refund(&state).await;
         if let Err(response) = record_chat(&state, &user, ChatStat::UpstreamError).await {
             return *response;
         }
         return chat_upstream(quota, "模型没有返回回复");
     };
     if let Err(response) = record_chat(&state, &user, ChatStat::Success).await {
+        reservation.refund(&state).await;
         return *response;
     }
-    quota["used"] = json!(used + 1);
+    quota["used"] = json!(reservation.used);
     quota["remaining"] = json!(if limit < 0 {
         -1
     } else {
-        (limit - used - 1).max(0)
+        (limit - reservation.used).max(0)
     });
     quota["reply"] = json!(reply);
     quota["model"] = json!(model);
     Json(quota).into_response()
 }
 
-async fn quota_json(state: &AppState, user: &Option<SessionUser>, limit: i64, used: i64) -> Value {
+fn quota_json(
+    state: &AppState,
+    user: &Option<SessionUser>,
+    limit: i64,
+    used: i64,
+    fixed: bool,
+) -> Value {
     // 对齐 Go chat.go 的标志位：chatEnabled = 配了 DeepSeek 或存在固定答案。
     let unlimited = user.as_ref().is_some_and(|item| item.unlimited);
     let deepseek = !state.cfg.deepseek_api_key.is_empty();
-    let mut fixed = false;
-    if let Some(pool) = state.db.as_ref() {
-        fixed = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT 1 FROM ai_fixed_answers WHERE status = 'active')",
-        )
-        .fetch_one(pool)
-        .await
-        .unwrap_or_else(|error| {
-            tracing::warn!(%error, "chat fixed answers flag failed");
-            false
-        });
-    }
     json!({
         "limit": if unlimited { -1 } else { limit },
         "used": used,
@@ -2572,163 +2623,15 @@ fn chat_quota_key(user: &Option<SessionUser>, headers: &HeaderMap) -> String {
     }
 }
 
-async fn quota_of(
-    state: &AppState,
-    headers: &HeaderMap,
-    user: &Option<SessionUser>,
-) -> Result<(i64, i64), Box<Response>> {
-    let limit = chat_daily_limit(user);
-    let key = format!(
-        "quota:chat:{}:{}",
-        crate::cache::sanitize(&chat_quota_key(user, headers)),
-        quota_date()
-    );
-    if let Some(used) = crate::cache::get_int(state, &key).await {
-        return Ok((limit, used.max(0)));
-    }
-    let Some(pool) = state.db.as_ref() else {
-        return Ok((limit, 0));
+fn quota_denied(mut payload: Value, too_fast: bool, exhausted: &str) -> Response {
+    let (code, message) = if too_fast {
+        ("RATE_LIMIT_EXCEEDED", "提问太快啦，请稍等 5 秒再试～")
+    } else {
+        ("DAILY_LIMIT_EXCEEDED", exhausted)
     };
-    let used: i64 = sqlx::query_scalar(
-        "SELECT used::bigint FROM ai_chat_quota WHERE identity_key = $1 AND quota_date = $2",
-    )
-    .bind(chat_quota_key(user, headers))
-    .bind(quota_date())
-    .fetch_optional(pool)
-    .await
-    .map_err(|error| Box::new(query_failed(&error)))?
-    .unwrap_or(0);
-    Ok((limit, used))
-}
-
-async fn claim_chat_turn(
-    state: &AppState,
-    headers: &HeaderMap,
-    user: &Option<SessionUser>,
-    limit: i64,
-) -> Result<(), Box<Response>> {
-    let qkey = format!(
-        "quota:chat:{}:{}",
-        crate::cache::sanitize(&chat_quota_key(user, headers)),
-        quota_date()
-    );
-    if state.cfg.redis_ready() {
-        let pace_key = format!(
-            "pace:chat:{}",
-            crate::cache::sanitize(&chat_quota_key(user, headers))
-        );
-        match crate::cache::set_nx(state, &pace_key, Duration::from_secs(5)).await {
-            Some(false) => {
-                record_chat(state, user, ChatStat::RateDenied).await?;
-                let used = crate::cache::get_int(state, &qkey).await.unwrap_or(0);
-                let mut quota = quota_json(state, user, limit, used).await;
-                quota["error"] = json!("RATE_LIMIT_EXCEEDED");
-                quota["message"] = json!("提问太快啦，请稍等 5 秒再试～");
-                return Err(Box::new(
-                    (StatusCode::TOO_MANY_REQUESTS, Json(quota)).into_response(),
-                ));
-            }
-            Some(true) => {
-                if let Some(used) =
-                    crate::cache::incr(state, &qkey, Duration::from_secs(26 * 3600)).await
-                {
-                    if limit >= 0 && used > limit {
-                        crate::cache::decr(state, &qkey).await;
-                        record_chat(state, user, ChatStat::QuotaDenied).await?;
-                        let mut quota = quota_json(state, user, limit, used - 1).await;
-                        quota["error"] = json!("DAILY_LIMIT_EXCEEDED");
-                        quota["message"] = json!("今日提问次数用完啦，明天再来问我吧～");
-                        return Err(Box::new(
-                            (StatusCode::TOO_MANY_REQUESTS, Json(quota)).into_response(),
-                        ));
-                    }
-                    return Ok(());
-                }
-            }
-            None => {}
-        }
-    }
-    let Some(pool) = state.db.as_ref() else {
-        return Ok(());
-    };
-    let claimed = sqlx::query_as::<_, (i64, bool, bool)>(
-        "WITH existing AS (
-            SELECT used, (last_request_at IS NULL OR last_request_at <= now() - interval '5 seconds') AS rate_ok
-            FROM ai_chat_quota WHERE identity_key = $1 AND quota_date = $2
-         ), updated AS (
-            INSERT INTO ai_chat_quota (identity_key, quota_date, used, last_request_at)
-            VALUES ($1, $2, 1, now())
-            ON CONFLICT (identity_key, quota_date) DO UPDATE
-            SET used = ai_chat_quota.used + 1, last_request_at = now()
-            WHERE (ai_chat_quota.last_request_at IS NULL
-                OR ai_chat_quota.last_request_at <= now() - interval '5 seconds')
-              AND ($3::bigint < 0 OR ai_chat_quota.used < $3::bigint)
-            RETURNING used
-         )
-         SELECT used::bigint, true AS claimed, true AS rate_ok FROM updated
-         UNION ALL
-         SELECT used::bigint, false AS claimed, rate_ok FROM existing
-         WHERE NOT EXISTS (SELECT 1 FROM updated)",
-    )
-    .bind(chat_quota_key(user, headers))
-    .bind(quota_date())
-    .bind(limit)
-    .fetch_one(pool)
-    .await;
-    let (used, open, rate_ok) = match claimed {
-        Ok(row) => row,
-        Err(error) => return Err(Box::new(query_failed(&error))),
-    };
-    if open {
-        return Ok(());
-    }
-    // Go reserveQuota 先判 5 秒间隔再判每日限额，两条都触发时报 RATE_LIMIT_EXCEEDED。
-    if rate_ok && limit >= 0 && used >= limit {
-        record_chat(state, user, ChatStat::QuotaDenied).await?;
-        let mut quota = quota_json(state, user, limit, used).await;
-        quota["error"] = json!("DAILY_LIMIT_EXCEEDED");
-        quota["message"] = json!("今日提问次数用完啦，明天再来问我吧～");
-        return Err(Box::new(
-            (StatusCode::TOO_MANY_REQUESTS, Json(quota)).into_response(),
-        ));
-    }
-    record_chat(state, user, ChatStat::RateDenied).await?;
-    let mut quota = quota_json(state, user, limit, used).await;
-    quota["error"] = json!("RATE_LIMIT_EXCEEDED");
-    quota["message"] = json!("提问太快啦，请稍等 5 秒再试～");
-    Err(Box::new(
-        (StatusCode::TOO_MANY_REQUESTS, Json(quota)).into_response(),
-    ))
-}
-
-/// 配额日界按东八区算，和 Go 版的本地日界一致。
-fn quota_date() -> chrono::NaiveDate {
-    (Utc::now() + chrono::Duration::hours(8)).date_naive()
-}
-
-/// 模型失败后退回预占的次数。
-async fn release_chat_turn(state: &AppState, headers: &HeaderMap, user: &Option<SessionUser>) {
-    let qkey = format!(
-        "quota:chat:{}:{}",
-        crate::cache::sanitize(&chat_quota_key(user, headers)),
-        quota_date()
-    );
-    if crate::cache::decr(state, &qkey).await.is_some() {
-        return;
-    }
-    let Some(pool) = state.db.as_ref() else {
-        return;
-    };
-    if let Err(error) = sqlx::query(
-        "UPDATE ai_chat_quota SET used = GREATEST(used - 1, 0) WHERE identity_key = $1 AND quota_date = $2",
-    )
-    .bind(chat_quota_key(user, headers))
-    .bind(quota_date())
-    .execute(pool)
-    .await
-    {
-        tracing::warn!(%error, "chat quota release failed");
-    }
+    payload["error"] = json!(code);
+    payload["message"] = json!(message);
+    (StatusCode::TOO_MANY_REQUESTS, Json(payload)).into_response()
 }
 
 enum ChatStat {
@@ -2760,31 +2663,29 @@ async fn record_chat(
     } else {
         (i32::from(user.is_none()), i32::from(user.is_some()))
     };
-    let hour = Utc::now().format("%Y-%m-%dT%H").to_string();
-    let day = Utc::now().date_naive();
-    let hourly = sqlx::query(
-        "INSERT INTO ai_chat_hourly (bucket, success, upstream_error, quota_denied, rate_denied, not_configured, guest_calls, user_calls)
+    // 小时桶保留已有 UTC 格式；日表作 UTC 归档。写入使用同一时刻、同一事务。
+    let now = Utc::now();
+    let written = sqlx::query(
+        "WITH hourly AS (
+         INSERT INTO ai_chat_hourly (bucket, success, upstream_error, quota_denied, rate_denied, not_configured, guest_calls, user_calls)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
          ON CONFLICT (bucket) DO UPDATE SET success = ai_chat_hourly.success + EXCLUDED.success, upstream_error = ai_chat_hourly.upstream_error + EXCLUDED.upstream_error,
            quota_denied = ai_chat_hourly.quota_denied + EXCLUDED.quota_denied, rate_denied = ai_chat_hourly.rate_denied + EXCLUDED.rate_denied,
-           not_configured = ai_chat_hourly.not_configured + EXCLUDED.not_configured, guest_calls = ai_chat_hourly.guest_calls + EXCLUDED.guest_calls, user_calls = ai_chat_hourly.user_calls + EXCLUDED.user_calls",
-    )
-    .bind(hour).bind(success).bind(upstream).bind(quota).bind(rate).bind(missing).bind(guest).bind(member)
-    .execute(pool).await;
-    if let Err(error) = hourly {
-        tracing::warn!(%error, "chat hourly stat write failed");
-    }
-    let daily = sqlx::query(
-        "INSERT INTO ai_chat_daily (bucket, success, upstream_error, quota_denied, rate_denied, not_configured, guest_calls, user_calls)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+           not_configured = ai_chat_hourly.not_configured + EXCLUDED.not_configured, guest_calls = ai_chat_hourly.guest_calls + EXCLUDED.guest_calls, user_calls = ai_chat_hourly.user_calls + EXCLUDED.user_calls
+         RETURNING bucket
+         )
+         INSERT INTO ai_chat_daily (bucket, success, upstream_error, quota_denied, rate_denied, not_configured, guest_calls, user_calls)
+         VALUES ($9, $2, $3, $4, $5, $6, $7, $8)
          ON CONFLICT (bucket) DO UPDATE SET success = ai_chat_daily.success + EXCLUDED.success, upstream_error = ai_chat_daily.upstream_error + EXCLUDED.upstream_error,
            quota_denied = ai_chat_daily.quota_denied + EXCLUDED.quota_denied, rate_denied = ai_chat_daily.rate_denied + EXCLUDED.rate_denied,
            not_configured = ai_chat_daily.not_configured + EXCLUDED.not_configured, guest_calls = ai_chat_daily.guest_calls + EXCLUDED.guest_calls, user_calls = ai_chat_daily.user_calls + EXCLUDED.user_calls",
     )
-    .bind(day).bind(success).bind(upstream).bind(quota).bind(rate).bind(missing).bind(guest).bind(member)
+    .bind(now.format("%Y-%m-%dT%H").to_string())
+    .bind(success).bind(upstream).bind(quota).bind(rate).bind(missing).bind(guest).bind(member)
+    .bind(now.date_naive())
     .execute(pool).await;
-    if let Err(error) = daily {
-        tracing::warn!(%error, "chat daily stat write failed");
+    if let Err(error) = written {
+        tracing::warn!(%error, "chat stat write failed");
     }
     Ok(())
 }
@@ -2792,21 +2693,24 @@ async fn record_chat(
 async fn fixed_answer(
     state: &AppState,
     message: &str,
-) -> Result<Option<(i64, String)>, Box<Response>> {
+) -> Result<(bool, Option<(i64, String)>), Box<Response>> {
     let Some(pool) = state.db.as_ref() else {
-        return Ok(None);
+        return Ok((false, None));
     };
     let normalized = crate::fixed_answers::normalize_question(message);
-    if normalized.is_empty() {
-        return Ok(None);
-    }
-    sqlx::query_as(
-        "SELECT id, answer FROM ai_fixed_answers WHERE status = 'active' AND normalized_question = $1 LIMIT 1",
+    // 命中时无需额外检查开关；未命中（含仅查额度的空问题）也返回一行。
+    let (enabled, id, answer) = sqlx::query_as::<_, (bool, Option<i64>, Option<String>)>(
+        "SELECT CASE WHEN a.id IS NOT NULL THEN true
+                     ELSE EXISTS (SELECT 1 FROM ai_fixed_answers WHERE status = 'active') END,
+                a.id, a.answer
+         FROM (VALUES (1)) AS seed(n) LEFT JOIN ai_fixed_answers a
+           ON a.normalized_question = $1 AND a.normalized_question <> '' AND a.status = 'active'",
     )
     .bind(normalized)
-    .fetch_optional(pool)
+    .fetch_one(pool)
     .await
-    .map_err(|error| Box::new(query_failed(&error)))
+    .map_err(|error| Box::new(query_failed(&error)))?;
+    Ok((enabled, id.zip(answer)))
 }
 
 fn chat_upstream(mut quota: Value, error: &str) -> Response {
@@ -2830,41 +2734,29 @@ async fn chat_stats(State(state): State<AppState>, Query(query): Query<DaysQuery
         Some(n) if (1..=90).contains(&n) => n,
         _ => 14,
     };
-    let today = Utc::now().date_naive();
-    let since = today - chrono::Duration::days(days - 1);
+    let today = crate::quota::business_day(Utc::now());
     let (daily, hourly) = if let Some(pool) = state.db.as_ref() {
-        let prefix = Utc::now().format("%Y-%m-%dT").to_string();
-        let stats_limit = Duration::from_secs(2);
-        let (daily, hourly, quota) = tokio::join!(
-            tokio::time::timeout(
-                stats_limit,
-                sqlx::query_as::<_, (NaiveDate, i32, i32, i32, i32, i32, i32, i32)>(
-                    "SELECT bucket, success, upstream_error, quota_denied, rate_denied, not_configured, guest_calls, user_calls FROM ai_chat_daily WHERE bucket >= $1 ORDER BY bucket",
+        // 接口最多查询 90 天，小时表保留 120 天。配额是预占量，不是成功次数。
+        let (start, end) = stats_bounds(today, days);
+        let rows = sqlx::query_as::<_, StatBucket>(
+            "SELECT bucket, success, upstream_error, quota_denied, rate_denied, not_configured,
+                    guest_calls, user_calls FROM ai_chat_hourly
+             WHERE bucket >= $1 AND bucket < $2 ORDER BY bucket",
+        )
+        .bind(start)
+        .bind(end)
+        .fetch_all(pool);
+        match tokio::time::timeout(Duration::from_secs(2), rows).await {
+            Ok(Ok(rows)) => local_stats(today, rows),
+            Ok(Err(error)) => return query_failed(&error),
+            Err(_) => {
+                return fail(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "STATS_UNAVAILABLE",
+                    "统计读取超时，请稍后重试",
                 )
-                .bind(since)
-                .fetch_all(pool),
-            ),
-            tokio::time::timeout(
-                stats_limit,
-                sqlx::query_as::<_, (String, i32, i32, i32, i32, i32)>(
-                    "SELECT bucket, success, upstream_error, quota_denied, rate_denied, not_configured FROM ai_chat_hourly WHERE bucket LIKE $1 || '%' ORDER BY bucket",
-                )
-                .bind(&prefix)
-                .fetch_all(pool),
-            ),
-            tokio::time::timeout(
-                stats_limit,
-                sqlx::query_as::<_, (NaiveDate, i64, i64, i64)>(
-                    "SELECT quota_date, COALESCE(SUM(used), 0)::bigint, COALESCE(SUM(CASE WHEN identity_key LIKE 'guest:%' THEN used ELSE 0 END), 0)::bigint, COALESCE(SUM(CASE WHEN identity_key LIKE 'user:%' THEN used ELSE 0 END), 0)::bigint FROM ai_chat_quota WHERE quota_date >= $1 GROUP BY quota_date",
-                )
-                .bind(since)
-                .fetch_all(pool),
-            ),
-        );
-        let mut daily = stats_rows(daily);
-        let hourly = stats_rows(hourly);
-        merge_quota_daily(&mut daily, &stats_rows(quota));
-        (daily, hourly)
+            }
+        }
     } else {
         (Vec::new(), Vec::new())
     };
@@ -2881,45 +2773,45 @@ async fn chat_stats(State(state): State<AppState>, Query(query): Query<DaysQuery
 type DailyRow = (NaiveDate, i32, i32, i32, i32, i32, i32, i32);
 type HourlyRow = (String, i32, i32, i32, i32, i32);
 
-fn stats_rows<T>(
-    result: Result<Result<Vec<T>, sqlx::Error>, tokio::time::error::Elapsed>,
-) -> Vec<T> {
-    match result {
-        Ok(Ok(rows)) => rows,
-        Ok(Err(error)) => {
-            tracing::warn!(%error, "chat stats query failed");
-            Vec::new()
-        }
-        Err(_) => {
-            tracing::warn!("chat stats query timed out");
-            Vec::new()
-        }
-    }
+type StatBucket = (String, i32, i32, i32, i32, i32, i32, i32);
+
+fn stats_bounds(today: NaiveDate, days: i64) -> (String, String) {
+    // UTC+8 的零点对应前一日 16:00 UTC。
+    let start = today - chrono::Duration::days(days);
+    (format!("{start}T16"), format!("{today}T16"))
 }
 
-fn merge_quota_daily(daily: &mut Vec<DailyRow>, quota: &[(NaiveDate, i64, i64, i64)]) {
-    for (date, used, guest, user) in quota {
-        if *used <= 0 {
+fn local_stats(today: NaiveDate, rows: Vec<StatBucket>) -> (Vec<DailyRow>, Vec<HourlyRow>) {
+    let mut daily = std::collections::BTreeMap::new();
+    let mut hourly = Vec::new();
+    for (key, success, errors, quota, rate, missing, guest, member) in rows {
+        let Ok(utc) = chrono::NaiveDateTime::parse_from_str(&format!("{key}:00"), "%Y-%m-%dT%H:%M")
+        else {
+            tracing::warn!("skipping invalid chat hour");
             continue;
-        }
-        let used = i32::try_from(*used).unwrap_or(i32::MAX);
-        let guest = i32::try_from(*guest).unwrap_or(i32::MAX);
-        let user = i32::try_from(*user).unwrap_or(i32::MAX);
-        if let Some(row) = daily.iter_mut().find(|row| row.0 == *date) {
-            if row.1 < used {
-                row.1 = used;
-            }
-            if row.6 < guest {
-                row.6 = guest;
-            }
-            if row.7 < user {
-                row.7 = user;
-            }
-        } else {
-            daily.push((*date, used, 0, 0, 0, 0, guest, user));
+        };
+        let local = utc + chrono::Duration::hours(8);
+        let day = local.date();
+        let row = daily.entry(day).or_insert((day, 0, 0, 0, 0, 0, 0, 0));
+        row.1 += success;
+        row.2 += errors;
+        row.3 += quota;
+        row.4 += rate;
+        row.5 += missing;
+        row.6 += guest;
+        row.7 += member;
+        if day == today {
+            hourly.push((
+                local.format("%Y-%m-%dT%H").to_string(),
+                success,
+                errors,
+                quota,
+                rate,
+                missing,
+            ));
         }
     }
-    daily.sort_by_key(|row| row.0);
+    (daily.into_values().collect(), hourly)
 }
 
 fn chat_stats_json(
@@ -2949,7 +2841,7 @@ fn chat_stats_json(
         }
     }
     let hourly_items: Vec<Value> = by_hour.iter().enumerate().map(|(hour, (success, upstream, quota, rate, missing))| {
-        json!({"hour": format!("{hour:02}"), "success": success, "upstreamError": upstream, "quotaDenied": quota, "rateDenied": rate, "notConfigured": missing, "total": success + upstream + quota + rate})
+        json!({"hour": format!("{hour:02}"), "success": success, "upstreamError": upstream, "quotaDenied": quota, "rateDenied": rate, "notConfigured": missing, "total": success + upstream + quota + rate + missing})
     }).collect();
     let today_key = today.to_string();
     let mut today_success = 0;
@@ -3000,7 +2892,7 @@ fn percent_text(success: i64, total: i64) -> String {
 
 async fn image_quota(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let user = session_user(&state, &headers).await;
-    let (limit, used) = match image_quota_of(&state, &user).await {
+    let (_, limit, used) = match image_quota_of(&state, &user).await {
         Ok(value) => value,
         Err(response) => return *response,
     };
@@ -3030,139 +2922,16 @@ fn image_quota_json(state: &AppState, user: &Option<SessionUser>, limit: i64, us
 async fn image_quota_of(
     state: &AppState,
     user: &Option<SessionUser>,
-) -> Result<(i64, i64), Box<Response>> {
-    const LIMIT: i64 = 3;
+) -> Result<(Option<crate::quota::Bucket>, i64, i64), Box<Response>> {
     let Some(user) = user else {
-        return Ok((0, 0));
+        return Ok((None, 0, 0));
     };
-    let key = format!("quota:image:user:{}:{}", user.id, quota_date());
-    if let Some(used) = crate::cache::get_int(state, &key).await {
-        return Ok((LIMIT, used.max(0)));
-    }
-    let Some(pool) = state.db.as_ref() else {
-        return Ok((LIMIT, 0));
-    };
-    let used: i64 = sqlx::query_scalar(
-        "SELECT used::bigint FROM ai_image_quota WHERE identity_key = $1 AND quota_date = $2",
-    )
-    .bind(format!("user:{}", user.id))
-    .bind(quota_date())
-    .fetch_optional(pool)
-    .await
-    .map_err(|error| Box::new(query_failed(&error)))?
-    .unwrap_or(0);
-    Ok((LIMIT, used))
-}
-
-/// 生成前原子预占一次额度；满额或 5 秒间隔不足时返回 429。
-async fn claim_image_quota(
-    state: &AppState,
-    user: &SessionUser,
-    limit: i64,
-) -> Result<(), Box<Response>> {
-    let qkey = format!("quota:image:user:{}:{}", user.id, quota_date());
-    if state.cfg.redis_ready() {
-        let pace_key = format!("pace:image:user:{}", user.id);
-        match crate::cache::set_nx(state, &pace_key, Duration::from_secs(5)).await {
-            Some(false) => {
-                let used = crate::cache::get_int(state, &qkey).await.unwrap_or(0);
-                let mut body = image_quota_json(state, &Some(user.clone()), limit, used);
-                body["error"] = json!("RATE_LIMIT_EXCEEDED");
-                body["message"] = json!("提问太快啦，请稍等 5 秒再试～");
-                return Err(Box::new(
-                    (StatusCode::TOO_MANY_REQUESTS, Json(body)).into_response(),
-                ));
-            }
-            Some(true) => {
-                if let Some(used) =
-                    crate::cache::incr(state, &qkey, Duration::from_secs(26 * 3600)).await
-                {
-                    if limit >= 0 && used > limit {
-                        crate::cache::decr(state, &qkey).await;
-                        let mut body =
-                            image_quota_json(state, &Some(user.clone()), limit, used - 1);
-                        body["error"] = json!("DAILY_LIMIT_EXCEEDED");
-                        body["message"] = json!("今日生图次数用完啦，明天再来画吧～");
-                        return Err(Box::new(
-                            (StatusCode::TOO_MANY_REQUESTS, Json(body)).into_response(),
-                        ));
-                    }
-                    return Ok(());
-                }
-            }
-            None => {}
-        }
-    }
-    let Some(pool) = state.db.as_ref() else {
-        return Ok(());
-    };
-    let claimed = sqlx::query_as::<_, (i64, bool, bool)>(
-        "WITH existing AS (
-            SELECT used, (last_request_at IS NULL OR last_request_at <= now() - interval '5 seconds') AS rate_ok
-            FROM ai_image_quota WHERE identity_key = $1 AND quota_date = $2
-         ), updated AS (
-            INSERT INTO ai_image_quota (identity_key, quota_date, used, last_request_at)
-            VALUES ($1, $2, 1, now())
-            ON CONFLICT (identity_key, quota_date) DO UPDATE
-            SET used = ai_image_quota.used + 1, last_request_at = now()
-            WHERE (ai_image_quota.last_request_at IS NULL
-                OR ai_image_quota.last_request_at <= now() - interval '5 seconds')
-              AND ($3::bigint < 0 OR ai_image_quota.used < $3::bigint)
-            RETURNING used
-         )
-         SELECT used::bigint, true AS claimed, true AS rate_ok FROM updated
-         UNION ALL
-         SELECT used::bigint, false AS claimed, rate_ok FROM existing
-         WHERE NOT EXISTS (SELECT 1 FROM updated)",
-    )
-    .bind(format!("user:{}", user.id))
-    .bind(quota_date())
-    .bind(limit)
-    .fetch_one(pool)
-    .await;
-    let (used, open, rate_ok) = match claimed {
-        Ok(row) => row,
-        Err(error) => return Err(Box::new(query_failed(&error))),
-    };
-    if open {
-        return Ok(());
-    }
-    // 和 Go reserveQuota 一致：先判 5 秒间隔再判每日限额，两条都触发时报 RATE_LIMIT_EXCEEDED。
-    if rate_ok && limit >= 0 && used >= limit {
-        let mut body = image_quota_json(state, &Some(user.clone()), limit, used);
-        body["error"] = json!("DAILY_LIMIT_EXCEEDED");
-        body["message"] = json!("今日生图次数用完啦，明天再来画吧～");
-        return Err(Box::new(
-            (StatusCode::TOO_MANY_REQUESTS, Json(body)).into_response(),
-        ));
-    }
-    let mut body = image_quota_json(state, &Some(user.clone()), limit, used);
-    body["error"] = json!("RATE_LIMIT_EXCEEDED");
-    body["message"] = json!("提问太快啦，请稍等 5 秒再试～");
-    Err(Box::new(
-        (StatusCode::TOO_MANY_REQUESTS, Json(body)).into_response(),
-    ))
-}
-
-/// 生成失败后退回预占的额度。
-async fn release_image_quota(state: &AppState, user: &SessionUser) {
-    let qkey = format!("quota:image:user:{}:{}", user.id, quota_date());
-    if crate::cache::decr(state, &qkey).await.is_some() {
-        return;
-    }
-    let Some(pool) = state.db.as_ref() else {
-        return;
-    };
-    if let Err(error) = sqlx::query(
-        "UPDATE ai_image_quota SET used = GREATEST(used - 1, 0) WHERE identity_key = $1 AND quota_date = $2",
-    )
-    .bind(format!("user:{}", user.id))
-    .bind(quota_date())
-    .execute(pool)
-    .await
-    {
-        tracing::warn!(%error, "image quota release failed");
-    }
+    let bucket = crate::quota::Bucket::new(crate::quota::Kind::Image, format!("user:{}", user.id));
+    let used = bucket
+        .used(state)
+        .await
+        .map_err(|error| Box::new(query_failed(&error)))?;
+    Ok((Some(bucket), 3, used))
 }
 
 #[derive(Deserialize)]
@@ -3182,12 +2951,12 @@ async fn image_create(
         return *response;
     }
     let user = session_user(&state, &headers).await;
-    let (limit, used) = match image_quota_of(&state, &user).await {
+    let (bucket, limit, used) = match image_quota_of(&state, &user).await {
         Ok(value) => value,
         Err(response) => return *response,
     };
     let quota = image_quota_json(&state, &user, limit, used);
-    let Some(current) = user.as_ref() else {
+    let (Some(current), Some(bucket)) = (user.as_ref(), bucket) else {
         let mut body = quota;
         body["error"] = json!("LOGIN_REQUIRED");
         body["message"] = json!("请先登录后再生图，避免额度被刷爆。");
@@ -3222,16 +2991,33 @@ async fn image_create(
         body["message"] = json!("今日生图次数用完啦，明天再来画吧～");
         return (StatusCode::TOO_MANY_REQUESTS, Json(body)).into_response();
     }
-    // unlimited 也走预占（limit 传 -1 不封顶），和 Go 一样计 used 并受 5 秒间隔约束。
-    if let Err(response) =
-        claim_image_quota(&state, current, if unlimited { -1 } else { limit }).await
+    let reservation = match bucket
+        .claim(&state, if unlimited { -1 } else { limit }, used)
+        .await
     {
-        return *response;
-    }
-    let response =
-        image_generate_flow(&state, &headers, &user, &prompt, &body, &quota, limit, used).await;
+        Ok(crate::quota::Claim::Granted(held)) => held,
+        Ok(crate::quota::Claim::Denied { used, too_fast }) => {
+            return quota_denied(
+                image_quota_json(&state, &user, limit, used),
+                too_fast,
+                "今日生图次数用完啦，明天再来画吧～",
+            );
+        }
+        Err(error) => return query_failed(&error),
+    };
+    let response = image_generate_flow(
+        &state,
+        &headers,
+        &user,
+        &prompt,
+        &body,
+        &quota,
+        limit,
+        reservation.used,
+    )
+    .await;
     if response.status() != StatusCode::OK {
-        release_image_quota(&state, current).await;
+        reservation.refund(&state).await;
     }
     response
 }
@@ -3389,7 +3175,7 @@ async fn image_generate_flow(
         return *response;
     }
     // 预占已把 used 加一，成功响应直接展示预占后的口径。
-    let mut out = image_quota_json(state, user, limit, used + 1);
+    let mut out = image_quota_json(state, user, limit, used);
     out["image"] = json!({"url": stored.url, "path": stored.key, "mimeType": stored.mime, "size": stored.size, "width": generated.width, "height": generated.height});
     out["size"] = json!(generated.size);
     out["model"] = json!(generated.model);
@@ -3402,6 +3188,28 @@ async fn image_generate_flow(
 struct GalleryQuery {
     limit: Option<String>,
     before: Option<String>,
+}
+
+// 展示时间仍用整秒；游标必须保留 PostgreSQL 的微秒和同一时间内的顺序。
+fn gallery_cursor(created: DateTime<Utc>, id: i64) -> String {
+    format!(
+        "{}|{id}",
+        created.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+    )
+}
+
+fn parse_gallery_cursor(raw: &str) -> Option<(DateTime<Utc>, i64)> {
+    let (stamp, id) = match raw.split_once('|') {
+        Some((stamp, id)) => (stamp, id.parse::<i64>().ok().filter(|id| *id > 0)?),
+        // 老客户端只传时间，id=0 保持原来的严格小于语义。
+        None => (raw, 0),
+    };
+    Some((
+        DateTime::parse_from_rfc3339(stamp)
+            .ok()?
+            .with_timezone(&Utc),
+        id,
+    ))
 }
 
 async fn image_gallery(
@@ -3436,62 +3244,63 @@ async fn image_gallery(
         .filter(|value| !value.is_empty())
     {
         None => None,
-        Some(value) => match DateTime::parse_from_rfc3339(value) {
-            Ok(parsed) => Some(parsed.with_timezone(&Utc)),
-            Err(_) => return Json(json!({"items": [], "nextCursor": null})).into_response(),
+        Some(value) => match parse_gallery_cursor(value) {
+            Some(parsed) => Some(parsed),
+            None => return Json(json!({"items": [], "nextCursor": null})).into_response(),
         },
     };
-    let rows = sqlx::query_as::<
-        _,
-        (
-            String,
-            String,
-            String,
-            DateTime<Utc>,
-            String,
-            String,
-            String,
-        ),
-    >(
-        "SELECT g.prompt, g.image_url, g.size, g.created_at,
+    // 首屏与翻页分开构造，避免可空 OR 条件影响索引范围扫描。
+    let mut query = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+        "SELECT g.id, g.prompt, g.image_url, g.size, g.created_at,
                 COALESCE(u.email, ''), COALESCE(u.display_name, ''), g.author
-         FROM ai_images g
-         LEFT JOIN users u ON u.email = g.author
-         WHERE ($1::timestamptz IS NULL OR g.created_at < $1)
-         ORDER BY g.created_at DESC LIMIT $2",
-    )
-    .bind(before)
-    .bind(limit)
-    .fetch_all(pool)
-    .await;
-    let rows = match rows {
+         FROM ai_images g LEFT JOIN users u ON u.email = g.author",
+    );
+    if let Some((stamp, id)) = before {
+        query
+            .push(" WHERE (g.created_at, g.id) < (")
+            .push_bind(stamp)
+            .push(", ")
+            .push_bind(id)
+            .push(")");
+    }
+    query
+        .push(" ORDER BY g.created_at DESC, g.id DESC LIMIT ")
+        .push_bind(limit + 1);
+    type GalleryRow = (
+        i64,
+        String,
+        String,
+        String,
+        DateTime<Utc>,
+        String,
+        String,
+        String,
+    );
+    let mut rows = match query.build_query_as::<GalleryRow>().fetch_all(pool).await {
         Ok(rows) => rows,
         Err(error) => return query_failed(&error),
     };
-    let full = rows.len() as i64 == limit;
+    let next = if rows.len() > limit as usize {
+        rows.pop();
+        rows.last().map(|row| gallery_cursor(row.4, row.0))
+    } else {
+        None
+    };
     let items: Vec<Value> = rows
         .into_iter()
-        .map(|(prompt, url, size, created, email, display_name, stored_author)| {
-            // 和 Go 一样联表 users 现算 displayNameOrEmail：显示名空时用邮箱前缀，截 12 字。
+        .map(|(_, prompt, url, size, created, email, display_name, stored_author)| {
             let author = if email.is_empty() && display_name.is_empty() {
                 if stored_author.contains('@') {
-                    // 新行存邮箱，用户已注销时和 Go 一样显示「访客」。
                     "访客".to_string()
                 } else {
-                    // 旧行是插入时的显示名快照，兜底直接展示。
                     crate::account::display_name_or_email("", &stored_author)
                 }
             } else {
                 crate::account::display_name_or_email(&email, &display_name)
             };
-            json!({"prompt": prompt, "imageUrl": url, "size": size, "author": author, "createdAt": created.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)})
+            json!({"prompt": prompt, "imageUrl": url, "size": size, "author": author, "createdAt": go_timestamp(created)})
         })
         .collect();
-    let next = if full {
-        items.last().and_then(|item| item.get("createdAt").cloned())
-    } else {
-        None
-    };
     Json(json!({"items": items, "nextCursor": next})).into_response()
 }
 
@@ -3623,22 +3432,15 @@ async fn owner_status(State(state): State<AppState>, headers: HeaderMap) -> Resp
     };
     let pool = state.db.as_ref();
     let (user_total, registered_total) = if let Some(pool) = pool {
-        let total: i64 = match sqlx::query_scalar("SELECT COUNT(*) FROM users")
-            .fetch_one(pool)
-            .await
+        match sqlx::query_as::<_, (i64, i64)>(
+            "SELECT COUNT(*), COUNT(*) FILTER (WHERE NOT is_owner) FROM users",
+        )
+        .fetch_one(pool)
+        .await
         {
-            Ok(total) => total,
+            Ok(counts) => counts,
             Err(error) => return query_failed(&error),
-        };
-        let registered: i64 =
-            match sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE is_owner = false")
-                .fetch_one(pool)
-                .await
-            {
-                Ok(total) => total,
-                Err(error) => return query_failed(&error),
-            };
-        (total, registered)
+        }
     } else {
         (0, 0)
     };
@@ -3655,11 +3457,11 @@ async fn owner_status(State(state): State<AppState>, headers: HeaderMap) -> Resp
         Err(error) => return query_failed(&error),
     };
     let today_success: i64 = if let Some(pool) = pool {
-        let prefix = Utc::now().format("%Y-%m-%dT").to_string();
+        let (start, end) = stats_bounds(crate::quota::business_day(Utc::now()), 1);
         match sqlx::query_scalar(
-            "SELECT COALESCE(SUM(success), 0) FROM ai_chat_hourly WHERE bucket LIKE $1 || '%'",
+            "SELECT COALESCE(SUM(success), 0) FROM ai_chat_hourly WHERE bucket >= $1 AND bucket < $2",
         )
-        .bind(prefix)
+        .bind(start).bind(end)
         .fetch_one(pool)
         .await
         {
@@ -3811,10 +3613,15 @@ fn content_error(error: crate::site_store::StoreError, code: &str) -> Response {
     }
 }
 
-/// 内容写路径统一失效：该栏目列表 + 最近列表的共享缓存。
+/// 摘要与兼容版完整列表使用不同缓存；详情按主键读取，不另存副本。
 async fn invalidate_content_caches(state: &AppState, kind: &str) {
-    let kind_key = format!("content:{kind}");
-    crate::cache::del(state, &[kind_key.as_str(), "content:recent"]).await;
+    let key = format!("content:{kind}");
+    let summary = format!("{key}:summary");
+    crate::cache::del(
+        state,
+        &[&key, &summary, "content:recent", "content:recent:summary"],
+    )
+    .await;
 }
 
 /// 发布异步化：配了 QStash 就入队（带重试），否则进程内 spawn 尽力交付。
@@ -4005,20 +3812,48 @@ async fn internal_reindex(
     } else if let Err(response) = require_owner(&state, &headers).await {
         return *response;
     }
-    let images = match crate::jobs::index_images(&state).await {
-        Ok(count) => count,
-        Err(error) => {
-            tracing::warn!(%error, "image reindex failed");
-            0
+    // 只有空对象（兼容旧手动请求）或空请求体允许全量重建。
+    let target = if body.is_empty() {
+        None
+    } else {
+        match serde_json::from_slice::<Value>(&body) {
+            Ok(Value::Object(map)) if map.is_empty() => None,
+            Ok(Value::Object(map))
+                if map.len() == 1
+                    && map
+                        .get("entryId")
+                        .and_then(Value::as_i64)
+                        .is_some_and(|id| id > 0) =>
+            {
+                map["entryId"].as_i64()
+            }
+            _ => return fail(StatusCode::BAD_REQUEST, "INVALID_TARGET", "索引目标无效。"),
         }
     };
-    match crate::jobs::index_content(&state).await {
-        Ok(count) => Json(json!({"ok": true, "indexed": count, "images": images})).into_response(),
+    let result: Result<_, crate::jobs::JobError> = async {
+        if let Some(id) = target {
+            return Ok((crate::jobs::index_entry(&state, id).await?, 0));
+        }
+        let entries = crate::jobs::index_entries(&state).await?;
+        let images = if state.db.is_some() {
+            crate::jobs::index_images(&state).await?
+        } else {
+            0
+        };
+        // Serverless 包可能没有 Markdown 目录，不能因此跳过数据库内容和图库。
+        let files = crate::jobs::index_content(&state).await?;
+        Ok((files + entries, images))
+    }
+    .await;
+    match result {
+        Ok((indexed, images)) => {
+            Json(json!({"ok": true, "indexed": indexed, "images": images})).into_response()
+        }
         Err(error) => fail(StatusCode::BAD_GATEWAY, "INDEX_FAILED", &error.to_string()),
     }
 }
 
-/// 发布后的异步事：GitHub 写回 + 向量索引重建（邮件在留言侧单独入队）。
+/// GitHub 写回独立于搜索索引，友链、碎语、相册不触发全文和图片重建。
 async fn dispatch_publish_extras(state: &AppState, payload: Value) {
     let state2 = state.clone();
     let payload2 = payload.clone();
@@ -4026,12 +3861,23 @@ async fn dispatch_publish_extras(state: &AppState, payload: Value) {
         run_publish_job(&state2, &payload2).await;
     })
     .await;
-    let state3 = state.clone();
-    enqueue_or_spawn(state, "/api/internal/reindex", json!({}), async move {
-        if let Err(error) = crate::jobs::index_content(&state3).await {
-            tracing::warn!(%error, "async reindex failed");
-        }
-    })
+}
+
+async fn dispatch_entry_index(state: &AppState, kind: &str, id: i64) {
+    if !matches!(kind, "article" | "journal") || !state.cfg.vector_ready() {
+        return;
+    }
+    let worker = state.clone();
+    enqueue_or_spawn(
+        state,
+        "/api/internal/reindex",
+        json!({"entryId":id}),
+        async move {
+            if let Err(error) = crate::jobs::index_entry(&worker, id).await {
+                tracing::warn!(%error, id, "entry reindex failed");
+            }
+        },
+    )
     .await;
 }
 
@@ -4054,6 +3900,7 @@ async fn save_entry(
         Err(error) => return content_error(error, code),
     };
     invalidate_content_caches(state, &kind).await;
+    dispatch_entry_index(state, &kind, saved.id).await;
     if draft_id > 0 {
         if let Err(response) = mark_draft_published(state, draft_id).await {
             return *response;
@@ -4104,6 +3951,8 @@ async fn remove_entry(
     };
     match crate::site_store::delete(pool, id, kind).await {
         Ok(true) => {
+            invalidate_content_caches(state, kind).await;
+            dispatch_entry_index(state, kind, id).await;
             let target = id.to_string();
             if let Err(response) = note_audit(
                 state,
@@ -4121,7 +3970,6 @@ async fn remove_entry(
             {
                 return *response;
             }
-            invalidate_content_caches(state, kind).await;
             Json(owner_payload(&owner, json!({"id": id, "kind": kind}))).into_response()
         }
         Ok(false) => fail(StatusCode::NOT_FOUND, code, "没有这条内容"),
@@ -4160,49 +4008,72 @@ async fn site_stats(State(state): State<AppState>) -> Response {
     }
 }
 
-async fn content_recent(State(state): State<AppState>) -> Response {
-    if let Some((body, false)) = crate::cache::get(&state, "content:recent").await {
+#[derive(Deserialize, Default)]
+struct ContentQuery {
+    view: Option<String>,
+}
+
+async fn content_recent(
+    State(state): State<AppState>,
+    Query(query): Query<ContentQuery>,
+) -> Response {
+    content_items(&state, None, query).await
+}
+
+async fn content_list(
+    State(state): State<AppState>,
+    Path(kind): Path<String>,
+    Query(query): Query<ContentQuery>,
+) -> Response {
+    if !crate::site_store::known_kind(&kind) {
+        return fail(StatusCode::NOT_FOUND, "NOT_FOUND", "栏目无效");
+    }
+    content_items(&state, Some(&kind), query).await
+}
+
+async fn content_items(state: &AppState, kind: Option<&str>, query: ContentQuery) -> Response {
+    use crate::site_store;
+    let summary = query.view.as_deref() == Some("summary");
+    let suffix = if summary { ":summary" } else { "" };
+    let key = format!("content:{}{suffix}", kind.unwrap_or("recent"));
+    if let Some((body, false)) = crate::cache::get(state, &key).await {
         return Json(body).into_response();
     }
     let Some(pool) = state.db.as_ref() else {
         return Json(json!({"items": []})).into_response();
     };
-    match crate::site_store::list_recent(pool, 30).await {
+    let result = if summary {
+        site_store::summaries(pool, kind).await
+    } else {
+        let entries = match kind {
+            Some(kind) => site_store::list(pool, kind).await,
+            None => site_store::list_recent(pool, 30).await,
+        };
+        entries.map(|items| items.iter().map(site_store::entry_json).collect())
+    };
+    match result {
         Ok(items) => {
-            let items: Vec<Value> = items.iter().map(crate::site_store::entry_json).collect();
             let body = json!({"items": items});
-            crate::cache::set(
-                &state,
-                "content:recent",
-                &body,
-                false,
-                Duration::from_secs(30),
-            )
-            .await;
+            crate::cache::set(state, &key, &body, false, Duration::from_secs(30)).await;
             Json(body).into_response()
         }
         Err(error) => content_error(error, "CONTENT_READ_FAILED"),
     }
 }
 
-async fn content_list(State(state): State<AppState>, Path(kind): Path<String>) -> Response {
-    if !crate::site_store::known_kind(&kind) {
-        return fail(StatusCode::NOT_FOUND, "NOT_FOUND", "栏目无效");
-    }
-    let key = format!("content:{kind}");
-    if let Some((body, false)) = crate::cache::get(&state, &key).await {
-        return Json(body).into_response();
-    }
-    let Some(pool) = state.db.as_ref() else {
-        return Json(json!({"items": []})).into_response();
+async fn content_detail(
+    State(state): State<AppState>,
+    Path((kind, id)): Path<(String, String)>,
+) -> Response {
+    let missing = || fail(StatusCode::NOT_FOUND, "NOT_FOUND", "没有这条内容");
+    let (Some(pool), Ok(id)) = (state.db.as_ref(), id.parse::<i64>()) else {
+        return missing();
     };
-    match crate::site_store::list(pool, &kind).await {
-        Ok(items) => {
-            let items: Vec<Value> = items.iter().map(crate::site_store::entry_json).collect();
-            let body = json!({"items": items});
-            crate::cache::set(&state, &key, &body, false, Duration::from_secs(30)).await;
-            Json(body).into_response()
+    match crate::site_store::find(pool, &kind, id).await {
+        Ok(Some(entry)) => {
+            Json(json!({"item": crate::site_store::entry_json(&entry)})).into_response()
         }
+        Ok(None) => missing(),
         Err(error) => content_error(error, "CONTENT_READ_FAILED"),
     }
 }
@@ -5801,21 +5672,11 @@ async fn owner_friend_approve(
     if !avatar.is_empty() && !public_http_url(&avatar) {
         avatar = String::new();
     }
-    // 同 URL 去重：静态卡片或已通过条目里已有就不再落库。
-    let existing = crate::site_store::list(pool, "friend")
-        .await
-        .unwrap_or_default();
-    let normalized = url.trim_end_matches('/').to_lowercase();
-    let duplicate = existing.iter().any(|entry| {
-        entry
-            .extra
-            .get("url")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim_end_matches('/')
-            .to_lowercase()
-            == normalized
-    });
+    // 只做存在性查询；查询失败不能当作“未通过”再写一条。
+    let duplicate = match crate::site_store::friend_exists(pool, &url).await {
+        Ok(duplicate) => duplicate,
+        Err(error) => return query_failed(&error),
+    };
     let entry_id = if duplicate {
         0
     } else {
@@ -6240,11 +6101,31 @@ fn parse_candidate_answers(reply: &str) -> Vec<String> {
 }
 
 #[cfg(test)]
+#[path = "sql_tests.rs"]
+mod sql_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use axum::body::Body;
     use http_body_util::BodyExt;
     use tower::ServiceExt;
+
+    #[test]
+    fn gallery_cursor_preserves_microseconds_and_breaks_ties() {
+        let stamp = "2026-12-31T00:00:00.123456Z";
+        let t = DateTime::parse_from_rfc3339(stamp)
+            .unwrap()
+            .with_timezone(&Utc);
+        let cursor = parse_gallery_cursor(&gallery_cursor(t, 42)).unwrap();
+        assert_eq!(cursor, (t, 42));
+        assert!((t, 41) < cursor);
+        assert!((t - chrono::Duration::microseconds(1), 100) < cursor);
+        assert_eq!(parse_gallery_cursor(stamp), Some((t, 0)));
+        for bad in ["bad", "2026-12-31T00:00:00Z|-1", "2026-12-31T00:00:00Z|4|2"] {
+            assert!(parse_gallery_cursor(bad).is_none());
+        }
+    }
 
     #[tokio::test]
     async fn health_reports_missing_services() {
@@ -6420,18 +6301,26 @@ mod tests {
     }
 
     #[test]
-    fn quota_counts_fill_days_the_hourly_log_missed() {
+    fn utc_hour_buckets_are_counted_once_in_the_local_day() {
         let today = NaiveDate::from_ymd_opt(2026, 11, 12).unwrap();
-        let mut daily = vec![(today, 1, 0, 0, 0, 0, 0, 1)];
-        merge_quota_daily(
-            &mut daily,
-            &[
-                (today, 4, 1, 3),
-                (today - chrono::Duration::days(1), 2, 2, 0),
+        assert_eq!(
+            stats_bounds(today, 1),
+            ("2026-11-11T16".into(), "2026-11-12T16".into())
+        );
+        let (daily, hourly) = local_stats(
+            today,
+            vec![
+                ("2026-11-11T15".into(), 2, 0, 0, 0, 0, 1, 1),
+                ("2026-11-11T16".into(), 1, 0, 0, 0, 1, 1, 0),
+                ("2026-11-12T15".into(), 3, 0, 0, 0, 0, 0, 3),
             ],
         );
         assert_eq!(daily[0].1, 2);
-        assert_eq!(daily[1], (today, 4, 0, 0, 0, 0, 1, 3));
+        assert_eq!(daily[1], (today, 4, 0, 0, 0, 1, 1, 3));
+        let result = chat_stats_json("test", true, today, &daily, &hourly);
+        assert_eq!(result["summary"]["periodSuccess"], 6);
+        assert_eq!(result["hourlyToday"][0]["total"], 2);
+        assert_eq!(result["hourlyToday"][23]["success"], 3);
     }
 
     #[test]

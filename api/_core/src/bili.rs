@@ -371,24 +371,41 @@ async fn save_videos(
     author: &str,
     videos: &[OwnerVideo],
 ) -> Result<(), sqlx::Error> {
+    // 同一批不能两次更新同一主键。保留最后一项并按主键顺序加锁。
+    let unique: std::collections::BTreeMap<_, _> = videos
+        .iter()
+        .map(|video| (video.bvid.as_str(), video))
+        .collect();
+    let ids: Vec<_> = unique.keys().copied().collect();
+    let rows: Vec<_> = unique.into_values().collect();
     let mut tx = pool.begin().await?;
-    let mut ids = Vec::with_capacity(videos.len());
-    for video in videos {
-        ids.push(video.bvid.clone());
-        sqlx::query(
-            "INSERT INTO bilibili_videos (bvid, title, description, cover, cover_remote, published_at, duration, synced_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, now())
-             ON CONFLICT (bvid) DO UPDATE SET title = EXCLUDED.title, description = EXCLUDED.description, cover = EXCLUDED.cover, cover_remote = EXCLUDED.cover_remote, published_at = EXCLUDED.published_at, duration = EXCLUDED.duration, synced_at = now()",
-        )
-        .bind(&video.bvid)
-        .bind(&video.title)
-        .bind(&video.description)
-        .bind(format!("/api/v1/acg/image/owner_{}.jpg", video.bvid))
-        .bind(&video.cover_remote)
-        .bind(video.published_at)
-        .bind(&video.duration)
+    sqlx::query("SELECT pg_advisory_xact_lock(190232, 2)")
         .execute(&mut *tx)
         .await?;
+    for chunk in rows.chunks(500) {
+        let mut batch = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+            "INSERT INTO bilibili_videos AS v
+             (bvid, title, description, cover, cover_remote, published_at, duration) ",
+        );
+        batch.push_values(chunk, |mut row, video| {
+            row.push_bind(&video.bvid)
+                .push_bind(&video.title)
+                .push_bind(&video.description)
+                .push_bind(format!("/api/v1/acg/image/owner_{}.jpg", video.bvid))
+                .push_bind(&video.cover_remote)
+                .push_bind(video.published_at)
+                .push_bind(&video.duration);
+        });
+        batch.push(
+            " ON CONFLICT (bvid) DO UPDATE SET
+              title = EXCLUDED.title, description = EXCLUDED.description, cover = EXCLUDED.cover,
+              cover_remote = EXCLUDED.cover_remote, published_at = EXCLUDED.published_at,
+              duration = EXCLUDED.duration, synced_at = now()
+              WHERE (v.title, v.description, v.cover, v.cover_remote, v.published_at, v.duration)
+              IS DISTINCT FROM (EXCLUDED.title, EXCLUDED.description, EXCLUDED.cover,
+                                EXCLUDED.cover_remote, EXCLUDED.published_at, EXCLUDED.duration)",
+        );
+        batch.build().execute(&mut *tx).await?;
     }
     sqlx::query("DELETE FROM bilibili_videos WHERE NOT (bvid = ANY($1))")
         .bind(&ids)
@@ -541,6 +558,44 @@ fn hdslb_host(host: &str) -> bool {
         return false;
     };
     !rest.is_empty() && rest.chars().all(|ch| ch.is_ascii_digit())
+}
+
+#[cfg(test)]
+pub(crate) async fn check_snapshot(pool: &sqlx::PgPool) {
+    let now = Utc::now();
+    let video = |n, title: &str| OwnerVideo {
+        bvid: format!("BV{n:010}"),
+        title: title.into(),
+        published_at: now,
+        description: String::new(),
+        cover_remote: String::new(),
+        duration: "01:00".into(),
+        author: "sample".into(),
+    };
+    let mut rows: Vec<_> = (1..=501).map(|n| video(n, "old")).collect();
+    rows.push(video(1, "last"));
+    save_videos(pool, "123", "sample", &rows).await.unwrap();
+    let snapshot = || {
+        sqlx::query_as::<_, (i64, String, DateTime<Utc>)>(
+            "SELECT count(*) OVER (), title, synced_at FROM bilibili_videos ORDER BY bvid LIMIT 1",
+        )
+        .fetch_one(pool)
+    };
+    let first = snapshot().await.unwrap();
+    assert_eq!(first.0, 501);
+    assert_eq!(first.1, "last");
+    save_videos(pool, "123", "sample", &rows).await.unwrap();
+    assert_eq!(snapshot().await.unwrap(), first);
+    save_videos(pool, "123", "sample", &rows[..1])
+        .await
+        .unwrap();
+    let changed = snapshot().await.unwrap();
+    assert_eq!((changed.0, changed.1), (1, "old".into()));
+    save_videos(pool, "123", "sample", &[]).await.unwrap();
+    let empty: bool = sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM bilibili_videos)
+         AND EXISTS(SELECT 1 FROM bili_sync WHERE uid='123' AND state='ok' AND synced_at IS NOT NULL)")
+        .fetch_one(pool).await.unwrap();
+    assert!(empty);
 }
 
 #[cfg(test)]

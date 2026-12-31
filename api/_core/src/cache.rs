@@ -122,11 +122,14 @@ pub async fn decr(state: &AppState, key: &str) -> Option<i64> {
     rows.first()?.as_i64()
 }
 
-/// 读计数；未配置/不存在返回 None。
+/// GET 的 nil 表示零次；请求失败和非法响应不能当作未使用过。
 pub async fn get_int(state: &AppState, key: &str) -> Option<i64> {
     let rows = pipeline(state, vec![vec!["GET".into(), key.to_string()]]).await?;
-    let raw = rows.first()?.as_str()?;
-    raw.parse::<i64>().ok()
+    match rows.first()? {
+        Value::Null => Some(0),
+        Value::String(raw) => raw.parse().ok(),
+        _ => None,
+    }
 }
 
 /// SET key 1 NX EX ttl：键已存在返回 Some(false)（重复），新建返回 Some(true)。

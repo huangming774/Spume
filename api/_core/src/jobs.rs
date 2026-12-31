@@ -52,25 +52,58 @@ pub enum JobError {
     Image(String),
 }
 
-/// 清理过期会话、过期安全问答，以及 120 天前的聊天小时统计。
+/// 每次每表至多 1000 行，跳过其他任务已锁定的记录。日统计和审计日志不清理。
 pub async fn maintain(state: &AppState) -> Result<Value, JobError> {
     let pool = state.db.as_ref().ok_or(JobError::NoDatabase)?;
-    let sessions = delete_count(pool, "DELETE FROM sessions WHERE expires_at < now()").await?;
-    let challenges = delete_count(
-        pool,
-        "DELETE FROM login_challenges WHERE expires_at < now()",
-    )
-    .await?;
-    let cutoff = (Utc::now() - Duration::days(120))
+    let now = Utc::now();
+    let cutoff = (now - Duration::days(120))
         .format("%Y-%m-%dT%H")
         .to_string();
-    let hourly = sqlx::query("DELETE FROM ai_chat_hourly WHERE bucket < $1")
-        .bind(cutoff)
-        .execute(pool)
-        .await
-        .map_err(|error| JobError::Database(error.to_string()))?
-        .rows_affected();
-    Ok(json!({"sessions": sessions, "challenges": challenges, "hourly": hourly}))
+    let (sessions, challenges, hourly): (i64, i64, i64) = sqlx::query_as(
+        "WITH s AS (
+            DELETE FROM sessions WHERE id IN (
+                SELECT id FROM sessions WHERE expires_at < now()
+                ORDER BY expires_at LIMIT 1000 FOR UPDATE SKIP LOCKED
+            ) RETURNING 1
+         ), c AS (
+            DELETE FROM login_challenges WHERE token IN (
+                SELECT token FROM login_challenges WHERE expires_at < now()
+                ORDER BY expires_at LIMIT 1000 FOR UPDATE SKIP LOCKED
+            ) RETURNING 1
+         ), h AS (
+            DELETE FROM ai_chat_hourly WHERE bucket IN (
+                SELECT bucket FROM ai_chat_hourly WHERE bucket < $1
+                ORDER BY bucket LIMIT 1000 FOR UPDATE SKIP LOCKED
+            ) RETURNING 1
+         ) SELECT (SELECT count(*) FROM s), (SELECT count(*) FROM c), (SELECT count(*) FROM h)",
+    )
+    .bind(cutoff)
+    .fetch_one(pool)
+    .await
+    .map_err(db_error)?;
+    let mut counts = json!({"sessions": sessions, "challenges": challenges, "hourly": hourly});
+    if let Some(days) = state
+        .cfg
+        .quota_retention_days
+        .filter(|d| (30..=3650).contains(d))
+    {
+        let before = crate::quota::business_day(now) - Duration::days(i64::from(days));
+        for table in ["ai_chat_quota", "ai_image_quota"] {
+            let sql = format!(
+                "DELETE FROM {table} WHERE (identity_key, quota_date) IN (
+                    SELECT identity_key, quota_date FROM {table} WHERE quota_date < $1
+                    ORDER BY quota_date LIMIT 1000 FOR UPDATE SKIP LOCKED
+                 )"
+            );
+            let result = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(before)
+                .execute(pool)
+                .await
+                .map_err(db_error)?;
+            counts[table] = json!(result.rows_affected());
+        }
+    }
+    Ok(counts)
 }
 
 /// 把文章和建站日志写入 Zilliz Cloud（Milvus BM25 全文检索）。
@@ -91,11 +124,110 @@ pub async fn index_content(state: &AppState) -> Result<usize, JobError> {
     ensure_collection(state).await?;
     delete_prefix(state, "blog:").await?;
     delete_prefix(state, "journal:").await?;
-    if docs.is_empty() {
-        return Ok(0);
-    }
     insert_docs(state, &docs).await?;
     Ok(docs.len())
+}
+
+// 数据库文章使用独立命名空间，避免 Markdown 全量任务清掉刚发布的条目。
+// 正文是只增、删除的不可变记录；重试按当前数据库状态同步，不信任队列里的正文。
+fn entry_docs(id: i64, kind: &str, title: &str, body: &str) -> Vec<ContentDoc> {
+    let (category, path) = match kind {
+        "article" => ("blog", "/blog"),
+        "journal" => ("journal", "/build/post"),
+        _ => return Vec::new(),
+    };
+    split_documents(
+        category,
+        &format!("entry:{id}"),
+        &format!("{path}/{id}"),
+        title,
+        body,
+    )
+}
+
+pub(crate) async fn index_entry(state: &AppState, id: i64) -> Result<usize, JobError> {
+    if id <= 0 {
+        return Err(JobError::NotFound);
+    }
+    if !state.cfg.vector_ready() {
+        return Err(JobError::Vector("向量库还没有配置".into()));
+    }
+    let pool = state.db.as_ref().ok_or(JobError::NoDatabase)?;
+    let row = sqlx::query_as::<_, (String, String, String)>(
+        "SELECT kind, title, body FROM site_entries WHERE id = $1 AND kind IN ('article','journal')",
+    ).bind(id).fetch_optional(pool).await.map_err(db_error)?;
+    ensure_collection(state).await?;
+    let Some((kind, title, body)) = row else {
+        delete_prefix(state, &format!("entry:{id}:")).await?;
+        return Ok(0);
+    };
+    let docs = entry_docs(id, &kind, &title, &body);
+    insert_docs(state, &docs).await?;
+    // 发布和删除可能并发；索引写入期间若已删除，补偿清除刚写入的分片。
+    reconcile_deletions(state, pool, &[id]).await?;
+    Ok(docs.len())
+}
+
+async fn reconcile_deletions(
+    state: &AppState,
+    pool: &sqlx::PgPool,
+    ids: &[i64],
+) -> Result<(), JobError> {
+    let missing = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM unnest($1::bigint[]) AS batch(id)
+         WHERE NOT EXISTS (SELECT 1 FROM site_entries s WHERE s.id = batch.id)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+    .map_err(db_error)?;
+    for id in missing {
+        delete_prefix(state, &format!("entry:{id}:")).await?;
+    }
+    Ok(())
+}
+
+/// 仅手动全量任务补建数据库文章；定时 Markdown 任务不扫描内容表。
+pub(crate) async fn index_entries(state: &AppState) -> Result<usize, JobError> {
+    let Some(pool) = state.db.as_ref() else {
+        return Ok(0);
+    };
+    if !state.cfg.vector_ready() {
+        return Err(JobError::Vector("向量库还没有配置".into()));
+    }
+    ensure_collection(state).await?;
+    // 清理前验证读权限。清理后再取首页，避免漏掉两步之间发布的记录。
+    sqlx::query("SELECT id, kind, title, body FROM site_entries LIMIT 0")
+        .execute(pool)
+        .await
+        .map_err(db_error)?;
+    delete_prefix(state, "entry:").await?;
+    let mut cursor = 0i64;
+    let mut total = 0;
+    loop {
+        let rows = sqlx::query_as::<_, (i64, String, String, String)>(
+            "SELECT id, kind, title, body FROM site_entries
+             WHERE id > $1 AND kind IN ('article', 'journal') ORDER BY id LIMIT 32",
+        )
+        .bind(cursor)
+        .fetch_all(pool)
+        .await
+        .map_err(db_error)?;
+        let Some(last) = rows.last() else { break };
+        cursor = last.0;
+        let ids: Vec<_> = rows.iter().map(|row| row.0).collect();
+        let docs: Vec<_> = rows
+            .into_iter()
+            .flat_map(|(id, kind, title, body)| entry_docs(id, &kind, &title, &body))
+            .collect();
+        insert_docs(state, &docs).await?;
+        reconcile_deletions(state, pool, &ids).await?;
+        total += docs.len();
+        if ids.len() < 32 {
+            break;
+        }
+    }
+    Ok(total)
 }
 
 /// 生成图的索引文档：prompt 作为可搜索文本，url 指向图片本身。
@@ -112,7 +244,7 @@ pub fn image_doc(id: i64, prompt: &str, url: &str, author: &str) -> ContentDoc {
     }
 }
 
-/// 单条生成图写入索引（先删同 id 再插，幂等）。生图成功后异步调用。
+/// 生图成功后异步写入同一主键，重试不重复。
 pub async fn index_image(
     state: &AppState,
     id: i64,
@@ -124,33 +256,40 @@ pub async fn index_image(
         return Err(JobError::Vector("向量库还没有配置".into()));
     }
     ensure_collection(state).await?;
-    delete_ids(state, &[format!("image:{id}")]).await?;
     insert_docs(state, &[image_doc(id, prompt, url, author)]).await
 }
 
-/// 全量重建生成图索引：扫 ai_images 表，先删 image: 前缀再整批插。
+/// 仅手动重建遍历图库。清理前检查读权限，再按主键顺序分批取图。
 pub async fn index_images(state: &AppState) -> Result<usize, JobError> {
     if !state.cfg.vector_ready() {
         return Err(JobError::Vector("向量库还没有配置".into()));
     }
     let pool = state.db.as_ref().ok_or(JobError::NoDatabase)?;
-    let rows = sqlx::query_as::<_, (i64, String, String, String)>(
-        "SELECT id, prompt, image_url, author FROM ai_images ORDER BY id",
-    )
-    .fetch_all(pool)
-    .await
-    .map_err(|error| JobError::Database(error.to_string()))?;
     ensure_collection(state).await?;
+    sqlx::query("SELECT id, prompt, image_url, author FROM ai_images LIMIT 0")
+        .execute(pool)
+        .await
+        .map_err(db_error)?;
     delete_prefix(state, "image:").await?;
-    if rows.is_empty() {
-        return Ok(0);
+    let mut cursor = 0i64;
+    let mut total = 0;
+    loop {
+        let rows = sqlx::query_as::<_, (i64, String, String, String)>(
+            "SELECT id, prompt, image_url, author FROM ai_images WHERE id > $1 ORDER BY id LIMIT 100",
+        ).bind(cursor).fetch_all(pool).await.map_err(db_error)?;
+        let Some(last) = rows.last() else { break };
+        cursor = last.0;
+        let docs: Vec<_> = rows
+            .iter()
+            .map(|(id, prompt, url, author)| image_doc(*id, prompt, url, author))
+            .collect();
+        insert_docs(state, &docs).await?;
+        total += docs.len();
+        if docs.len() < 100 {
+            break;
+        }
     }
-    let docs: Vec<ContentDoc> = rows
-        .iter()
-        .map(|(id, prompt, url, author)| image_doc(*id, prompt, url, author))
-        .collect();
-    insert_docs(state, &docs).await?;
-    Ok(docs.len())
+    Ok(total)
 }
 
 /// 如果这张生成图还停在临时地址，就再转存一次到 R2。已经有对象键则直接返回。
@@ -209,10 +348,20 @@ pub async fn probe(
 /// 从一篇 Markdown 切出索引文档。
 pub fn documents(kind: &str, slug: &str, url: &str, markdown: &str) -> Vec<ContentDoc> {
     let (title, body) = title_and_body(markdown, slug);
-    let excerpt = excerpt_of(&body);
-    let pieces = chunks(&body);
+    split_documents(kind, &format!("{kind}:{slug}"), url, &title, &body)
+}
+
+fn split_documents(
+    kind: &str,
+    prefix: &str,
+    url: &str,
+    title: &str,
+    body: &str,
+) -> Vec<ContentDoc> {
+    let excerpt = excerpt_of(body);
+    let pieces = chunks(body);
     let pieces = if pieces.is_empty() {
-        vec![title.clone()]
+        vec![title.to_string()]
     } else {
         pieces
     };
@@ -220,9 +369,9 @@ pub fn documents(kind: &str, slug: &str, url: &str, markdown: &str) -> Vec<Conte
         .into_iter()
         .enumerate()
         .map(|(index, piece)| ContentDoc {
-            id: format!("{kind}:{slug}:{index}"),
+            id: format!("{prefix}:{index}"),
             data: format!("{title}\n\n{piece}"),
-            title: title.clone(),
+            title: title.to_string(),
             url: url.to_string(),
             excerpt: excerpt.clone(),
             kind: kind.to_string(),
@@ -234,12 +383,8 @@ fn store_error(error: ImageStoreError) -> JobError {
     JobError::Image(error.to_string())
 }
 
-async fn delete_count(pool: &sqlx::PgPool, sql: &str) -> Result<u64, JobError> {
-    Ok(sqlx::query(sqlx::AssertSqlSafe(sql))
-        .execute(pool)
-        .await
-        .map_err(|error| JobError::Database(error.to_string()))?
-        .rows_affected())
+fn db_error(error: sqlx::Error) -> JobError {
+    JobError::Database(error.to_string())
 }
 
 fn content_root(configured: &str) -> Result<PathBuf, JobError> {
@@ -362,7 +507,7 @@ async fn ensure_collection(state: &AppState) -> Result<(), JobError> {
     Ok(())
 }
 
-/// 按 id 前缀删掉旧条目。`prefix` 由调用方固定为 `blog:` / `journal:`。
+/// 前缀只能来自固定命名空间和解析为 i64 的主键，不能拼入外部文本。
 async fn delete_prefix(state: &AppState, prefix: &str) -> Result<(), JobError> {
     let filter = format!("id like \"{prefix}%\"");
     vector_post(
@@ -374,41 +519,24 @@ async fn delete_prefix(state: &AppState, prefix: &str) -> Result<(), JobError> {
     .map(|_| ())
 }
 
-/// 按精确 id 列表删除条目（单条重建用）。
-async fn delete_ids(state: &AppState, ids: &[String]) -> Result<(), JobError> {
-    if ids.is_empty() {
-        return Ok(());
-    }
-    let list = ids
-        .iter()
-        .map(|id| format!("\"{id}\""))
-        .collect::<Vec<_>>()
-        .join(", ");
-    vector_post(
-        state,
-        "v2/vectordb/entities/delete",
-        &json!({"collectionName": state.cfg.vector_collection, "filter": format!("id in [{list}]")}),
-    )
-    .await
-    .map(|_| ())
-}
-
-/// 整批插入文档。稀疏向量由 BM25 Function 在服务端生成，不用传。
+/// 固定主键分批 upsert，避免重复投递产生重复结果或覆盖整库。
 async fn insert_docs(state: &AppState, docs: &[ContentDoc]) -> Result<(), JobError> {
-    let rows: Vec<Value> = docs
-        .iter()
-        .map(|doc| {
-            json!({"id": doc.id, "text": doc.data, "title": doc.title, "url": doc.url,
-                   "excerpt": doc.excerpt, "type": doc.kind})
-        })
-        .collect();
-    vector_post(
-        state,
-        "v2/vectordb/entities/insert",
-        &json!({"collectionName": state.cfg.vector_collection, "data": rows}),
-    )
-    .await
-    .map(|_| ())
+    for batch in docs.chunks(100) {
+        let rows: Vec<Value> = batch
+            .iter()
+            .map(|doc| {
+                json!({"id": doc.id, "text": doc.data, "title": doc.title, "url": doc.url,
+                       "excerpt": doc.excerpt, "type": doc.kind})
+            })
+            .collect();
+        vector_post(
+            state,
+            "v2/vectordb/entities/upsert",
+            &json!({"collectionName": state.cfg.vector_collection, "data": rows}),
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// 健康探测：列出 collection 成功就算 up。

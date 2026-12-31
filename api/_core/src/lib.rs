@@ -22,6 +22,7 @@ pub mod map_tile;
 pub mod music;
 pub mod post_markdown;
 pub mod qstash;
+mod quota;
 mod r2;
 pub mod rate_limit;
 pub mod repo_commits;
@@ -52,6 +53,7 @@ async fn startup_tasks(pool: PgPool, cfg: Config) {
     let cfg = &cfg;
     if let Err(error) = db::migrate(pool).await {
         tracing::error!(%error, "db migration failed");
+        return;
     }
     match account::ensure_owner(pool, &cfg.owner_email).await {
         Ok(account::OwnerSeed::Created) => {

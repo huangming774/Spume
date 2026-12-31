@@ -4,7 +4,7 @@ import { Link, useParams } from 'react-router-dom';
 import { journalTo } from '../paths';
 import { Bilingual } from '../components/Bilingual';
 import { getArticle } from '../data/content';
-import { asJournal, useEntries } from '../../../../lib/siteEntries';
+import { asJournal, useEntry } from '../../../../lib/siteEntries';
 import { useI18n } from '../i18n/I18nContext';
 
 function decorateCodeBlocks(root: HTMLElement, copyLabel: string, copiedLabel: string) {
@@ -48,10 +48,12 @@ function decorateCodeBlocks(root: HTMLElement, copyLabel: string, copiedLabel: s
 export function PostPage() {
   const { slug } = useParams<{ slug: string }>();
   const { lang, t } = useI18n();
-  const { items, loaded } = useEntries('journal');
-  const article = slug
-    ? asJournal(items).find((item) => item.slug === slug) || getArticle(slug)
-    : undefined;
+  const fromFile = useMemo(() => (slug ? getArticle(slug) : undefined), [slug]);
+  const { item, loaded } = useEntry('journal', fromFile ? null : slug);
+  const article = useMemo(
+    () => fromFile || (item ? asJournal([item])[0] : undefined),
+    [fromFile, item],
+  );
   const proseRef = useRef<HTMLDivElement>(null);
 
   const bodyHtml = useMemo(

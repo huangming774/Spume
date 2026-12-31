@@ -124,44 +124,75 @@ pub async fn sync_pool(state: &AppState) -> Result<usize, WallpaperError> {
             last_error.unwrap_or(WallpaperError::Upstream("壁纸接口没有返回可用图片".into()))
         );
     }
-    let mut tx = pool
-        .begin()
-        .await
-        .map_err(|error| WallpaperError::Database(error.to_string()))?;
-    for item in &items {
-        sqlx::query(
-            "INSERT INTO wallpapers (id, url, preview_url, source, author, source_url, license_note, kind, status)
-             VALUES ($1, $2, $2, $3, 'Alcy', $2, 'Wallpaper served by the Alcy wallpaper API', 'api', 'active')
-             ON CONFLICT (id) DO NOTHING",
-        )
-        .bind(&item.id)
-        .bind(&item.url)
-        .bind(SOURCE)
-        .execute(&mut *tx)
-        .await
-        .map_err(|error| WallpaperError::Database(error.to_string()))?;
-    }
-    let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM wallpapers WHERE kind = 'api' AND status = 'active'",
-    )
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(|error| WallpaperError::Database(error.to_string()))?;
-    let extra = count - MAX_ITEMS;
-    if extra > 0 {
-        sqlx::query(
-            "DELETE FROM wallpapers WHERE id IN (SELECT id FROM wallpapers WHERE kind = 'api' AND status = 'active' ORDER BY added_at ASC, id ASC LIMIT $1)",
-        )
-        .bind(extra)
-        .execute(&mut *tx)
-        .await
-        .map_err(|error| WallpaperError::Database(error.to_string()))?;
-    }
-    tx.commit()
+    save_wallpapers(pool, &items)
         .await
         .map_err(|error| WallpaperError::Database(error.to_string()))?;
     warm_previews(&state.http, &items).await;
     Ok(items.len())
+}
+
+async fn save_wallpapers(
+    pool: &sqlx::PgPool,
+    items: &[WallpaperCandidate],
+) -> Result<(), sqlx::Error> {
+    let ids: Vec<_> = items.iter().map(|item| item.id.as_str()).collect();
+    let urls: Vec<_> = items.iter().map(|item| item.url.as_str()).collect();
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(190232, 4)")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO wallpapers (id, url, preview_url, source, author, source_url, license_note, kind, status)
+         SELECT id, url, url, $3, 'Alcy', url, 'Wallpaper served by the Alcy wallpaper API', 'api', 'active'
+         FROM unnest($1::text[], $2::text[]) AS batch(id,url)
+         ON CONFLICT (id) DO NOTHING",
+    ).bind(ids).bind(urls).bind(SOURCE).execute(&mut *tx).await?;
+    sqlx::query(
+        "DELETE FROM wallpapers WHERE id IN (
+            SELECT id FROM wallpapers WHERE kind = 'api' AND status = 'active'
+            ORDER BY added_at DESC, id DESC OFFSET $1
+         )",
+    )
+    .bind(MAX_ITEMS)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
+}
+
+#[cfg(test)]
+pub(crate) async fn check_snapshot(pool: &sqlx::PgPool) {
+    sqlx::query(
+        "INSERT INTO wallpapers (id,url,kind,added_at)
+        SELECT n::text,'img','api',now() - n*interval '1 hour' FROM generate_series(1,120) n",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO wallpapers(id,url,kind,status) VALUES
+        ('local','img','pool','active'),('off','img','api','inactive')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let items: Vec<_> = ["a", "b", "a"]
+        .iter()
+        .map(|id| WallpaperCandidate {
+            id: id.to_string(),
+            url: format!("https://example.test/{id}.webp"),
+        })
+        .collect();
+    for _ in 0..2 {
+        save_wallpapers(pool, &items).await.unwrap();
+        let counts: (i64, i64, i64) = sqlx::query_as(
+            "SELECT count(*), count(*) FILTER (WHERE id IN ('119','120')),
+             count(*) FILTER (WHERE id IN ('a','b','local','off')) FROM wallpapers",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(counts, (122, 0, 4));
+    }
 }
 
 async fn warm_previews(http: &reqwest::Client, items: &[WallpaperCandidate]) {

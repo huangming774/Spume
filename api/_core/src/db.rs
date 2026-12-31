@@ -6,10 +6,17 @@ use sqlx::{
     PgPool,
 };
 
-const SCHEMA: &str = include_str!("../migrations/001_init.sql");
-
-/// site_settings 里记录已应用的表结构指纹，指纹没变就跳过整套 DDL。
-const SCHEMA_KEY: &str = "schema:001_init";
+// 已部署的 001 继续沿用原指纹和键名。
+const MIGRATIONS: [(&str, &str); 2] = [
+    (
+        "schema:001_init",
+        include_str!("../migrations/001_init.sql"),
+    ),
+    (
+        "schema:002_read_indexes",
+        include_str!("../migrations/002_read_indexes.sql"),
+    ),
+];
 
 /// 每个实例的连接上限。生产跑在 Vercel，实例会并发好几个，
 /// 每个实例占 8 条会挤爆 Supabase 免费版的连接池（15 条）。
@@ -55,145 +62,73 @@ fn switch_session_pooler(url: &str) -> String {
     const SESSION: &str = ".pooler.supabase.com:5432/";
     const TRANSACTION: &str = ".pooler.supabase.com:6543/";
     if url.contains(SESSION) {
-        tracing::info!("db: switching Supabase session pooler (:5432) to transaction pooler (:6543)");
+        tracing::info!(
+            "db: switching Supabase session pooler (:5432) to transaction pooler (:6543)"
+        );
         url.replacen(SESSION, TRANSACTION, 1)
     } else {
         url.to_string()
     }
 }
 
-/// 补建表结构。指纹和上次一致时只花一次查询；失败只返回 Err，
-/// 调用方记日志即可，连接池照常可用。
+/// 常规冷启动只读一次版本表；只有缺表才按空库处理。
 pub async fn migrate(pool: &PgPool) -> Result<(), sqlx::Error> {
-    let fingerprint = schema_fingerprint();
-    let applied: Option<String> =
-        sqlx::query_scalar("SELECT value FROM site_settings WHERE key = $1")
-            .bind(SCHEMA_KEY)
-            .fetch_optional(pool)
-            .await
-            .unwrap_or(None);
-    if applied.as_deref() == Some(fingerprint.as_str()) {
-        tracing::info!("db: schema up to date, migration skipped");
-        return Ok(());
+    let versions = MIGRATIONS.map(|(key, sql)| (key, schema_fingerprint(sql)));
+    let keys: Vec<_> = versions.iter().map(|(key, _)| *key).collect();
+    let read = || {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT key, value FROM site_settings WHERE key = ANY($1::text[])",
+        )
+        .bind(&keys)
+    };
+    let matches = |rows: &[(String, String)], key: &str, version: &str| {
+        rows.iter().any(|(k, v)| k == key && v == version)
+    };
+    match read().fetch_all(pool).await {
+        Ok(rows) if versions.iter().all(|(k, v)| matches(&rows, k, v)) => return Ok(()),
+        Ok(_) => {}
+        Err(sqlx::Error::Database(err)) if err.code().as_deref() == Some("42P01") => {}
+        Err(err) => return Err(err),
     }
-    let started = std::time::Instant::now();
-    for statement in split_statements(SCHEMA) {
-        if skip_statement(statement) {
+    let mut tx = pool.begin().await?;
+    // 事务级互斥兼容事务连接池；拿锁后重新检查，避免多实例重复迁移。
+    sqlx::query("SELECT pg_advisory_xact_lock(190232, 1)")
+        .execute(&mut *tx)
+        .await?;
+    let exists: bool = sqlx::query_scalar("SELECT to_regclass('site_settings') IS NOT NULL")
+        .fetch_one(&mut *tx)
+        .await?;
+    let current = if exists {
+        read().fetch_all(&mut *tx).await?
+    } else {
+        Vec::new()
+    };
+    for ((key, sql), (_, version)) in MIGRATIONS.into_iter().zip(&versions) {
+        if matches(&current, key, version) {
             continue;
         }
-        sqlx::query(statement).execute(pool).await?;
+        // 每个版本仅发一批内嵌的静态 SQL，不能含请求参数或事务外命令。
+        sqlx::raw_sql(sql).execute(&mut *tx).await?;
+        sqlx::query(
+            "INSERT INTO site_settings (key, value, updated_at) VALUES ($1, $2, now())
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
+        )
+        .bind(key)
+        .bind(version)
+        .execute(&mut *tx)
+        .await?;
     }
-    sqlx::query(
-        "INSERT INTO site_settings (key, value, updated_at) VALUES ($1, $2, now())
-         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
-    )
-    .bind(SCHEMA_KEY)
-    .bind(&fingerprint)
-    .execute(pool)
-    .await?;
-    tracing::info!(elapsed_ms = started.elapsed().as_millis() as u64, "db: schema applied");
-    Ok(())
+    tx.commit().await
 }
 
 /// FNV-1a，只用来判断迁移 SQL 有没有变，不需要加密强度。
-fn schema_fingerprint() -> String {
+fn schema_fingerprint(sql: &str) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in SCHEMA.replace("\r\n", "\n").bytes() {
+    for byte in sql.replace("\r\n", "\n").bytes() {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
     format!("{hash:016x}")
-}
-
-/// 把迁移 SQL 切成语句。`;` 在行注释、块注释、字符串和 `$$(函数体)$$` 里
-/// 不是切分点，这样函数体和注释里的分号不会把语句切碎。空段直接丢掉。
-fn split_statements(sql: &str) -> Vec<&str> {
-    let mut statements = Vec::new();
-    let bytes = sql.as_bytes();
-    let mut start = 0;
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'-' if bytes.get(i + 1) == Some(&b'-') => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    i += 1;
-                }
-                i = (i + 2).min(bytes.len());
-            }
-            b'\'' => {
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'\'' {
-                        if bytes.get(i + 1) == Some(&b'\'') {
-                            i += 2;
-                            continue;
-                        }
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
-            }
-            b'$' => {
-                // $tag$ ... $tag$，tag 是空或标识符字符。
-                let mut end = i + 1;
-                while end < bytes.len()
-                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
-                {
-                    end += 1;
-                }
-                if end < bytes.len() && bytes[end] == b'$' {
-                    let tag = &sql[i..=end];
-                    let body = end + 1;
-                    i = match sql[body..].find(tag) {
-                        Some(offset) => body + offset + tag.len(),
-                        None => bytes.len(),
-                    };
-                } else {
-                    i += 1;
-                }
-            }
-            b';' => {
-                let statement = sql[start..i].trim();
-                if !statement.is_empty() {
-                    statements.push(statement);
-                }
-                start = i + 1;
-                i += 1;
-            }
-            _ => i += 1,
-        }
-    }
-    let statement = sql[start..].trim();
-    if !statement.is_empty() {
-        statements.push(statement);
-    }
-    statements
-}
-
-/// 建函数、存储过程、触发器的语句不执行：迁移只需要表结构，
-/// 而且运行账号通常没有建函数的权限，执行失败会拖垮整次建表。
-fn skip_statement(statement: &str) -> bool {
-    const SKIPPED: [&str; 6] = [
-        "CREATE FUNCTION",
-        "CREATE OR REPLACE FUNCTION",
-        "CREATE PROCEDURE",
-        "CREATE OR REPLACE PROCEDURE",
-        "CREATE TRIGGER",
-        "CREATE OR REPLACE TRIGGER",
-    ];
-    let head = statement.trim_start().to_ascii_uppercase();
-    let skipped = SKIPPED.iter().any(|prefix| head.starts_with(prefix));
-    if skipped {
-        tracing::warn!("db: skipping function/trigger statement in migration");
-    }
-    skipped
 }
 
 #[cfg(test)]
@@ -202,7 +137,8 @@ mod tests {
 
     #[test]
     fn session_pooler_is_switched_to_transaction_pooler() {
-        let url = "postgres://postgres.ref:pw@aws-0-ap-northeast-2.pooler.supabase.com:5432/postgres";
+        let url =
+            "postgres://postgres.ref:pw@aws-0-ap-northeast-2.pooler.supabase.com:5432/postgres";
         assert_eq!(
             switch_session_pooler(url),
             "postgres://postgres.ref:pw@aws-0-ap-northeast-2.pooler.supabase.com:6543/postgres"

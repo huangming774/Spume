@@ -450,17 +450,31 @@ pub async fn load_page(
     .bind(channel)
     .fetch_one(pool)
     .await?;
-    let roots = fetch_rows(
-        pool,
-        format!(
-            "SELECT {COLUMNS} FROM guestbook_messages WHERE channel = $1 AND parent_id = 0 AND {status} ORDER BY id DESC LIMIT $2 OFFSET $3"
-        ),
-        channel,
-        Some((page_size, offset)),
-        None,
-    )
-    .await?;
-    let replies = load_descendants(pool, channel, &roots, admin).await?;
+    // 递归只携带键和路径。按本页键集回表，避免高估递归行数时合并连接扫完整个主键。
+    let sql = format!(
+        "WITH RECURSIVE tree(msg_id, path) AS (
+            (SELECT id, ARRAY[id] FROM guestbook_messages
+             WHERE channel = $1 AND parent_id = 0 AND {status}
+             ORDER BY id DESC LIMIT $2 OFFSET $3)
+            UNION ALL
+            SELECT m.id, t.path || m.id FROM tree t
+            JOIN guestbook_messages m ON m.parent_id = t.msg_id AND m.channel = $1
+            WHERE m.{status} AND cardinality(t.path) <= $4 AND NOT m.id = ANY(t.path)
+         )
+         SELECT {COLUMNS} FROM guestbook_messages WHERE id = ANY(ARRAY(SELECT msg_id FROM tree))
+         ORDER BY CASE WHEN parent_id = 0 THEN id END DESC NULLS LAST, id ASC"
+    );
+    let rows = sqlx::query_as::<_, MessageRow>(AssertSqlSafe(sql))
+        .bind(channel)
+        .bind(page_size)
+        .bind(offset)
+        .bind(THREAD_DEPTH as i32)
+        .fetch_all(pool)
+        .await?;
+    let (roots, replies) = rows
+        .into_iter()
+        .map(stored_from_row)
+        .partition(|item| item.parent_id == 0);
     Ok((thread_json(roots, replies, admin), total))
 }
 
@@ -481,65 +495,6 @@ pub fn thread_json(
 }
 
 const COLUMNS: &str = "id, parent_id, nickname, avatar, content, ip_region, is_login_user, is_admin_user, status, ip_masked, user_agent_hash, created_at, extra::text, ua_os, ua_browser";
-
-async fn load_descendants(
-    pool: &PgPool,
-    channel: &str,
-    roots: &[StoredMessage],
-    admin: bool,
-) -> Result<Vec<StoredMessage>, sqlx::Error> {
-    let status = if admin {
-        "status IN ('visible', 'hidden')"
-    } else {
-        "status = 'visible'"
-    };
-    let mut pending: Vec<i64> = roots.iter().map(|item| item.id).collect();
-    let mut seen = HashSet::new();
-    let mut all = Vec::new();
-    for _ in 0..THREAD_DEPTH {
-        pending.retain(|id| seen.insert(*id));
-        if pending.is_empty() {
-            break;
-        }
-        let rows = fetch_rows(
-            pool,
-            format!(
-                "SELECT {COLUMNS} FROM guestbook_messages WHERE channel = $1 AND parent_id = ANY($2) AND {status} ORDER BY id ASC"
-            ),
-            channel,
-            None,
-            Some(&pending),
-        )
-        .await?;
-        pending = rows.iter().map(|item| item.id).collect();
-        all.extend(rows);
-    }
-    Ok(all)
-}
-
-async fn fetch_rows(
-    pool: &PgPool,
-    sql: String,
-    channel: &str,
-    page: Option<(i64, i64)>,
-    parents: Option<&[i64]>,
-) -> Result<Vec<StoredMessage>, sqlx::Error> {
-    let rows = if let Some((limit, offset)) = page {
-        sqlx::query_as::<_, MessageRow>(AssertSqlSafe(sql))
-            .bind(channel)
-            .bind(limit)
-            .bind(offset)
-            .fetch_all(pool)
-            .await?
-    } else {
-        sqlx::query_as::<_, MessageRow>(AssertSqlSafe(sql))
-            .bind(channel)
-            .bind(parents.unwrap_or(&[]))
-            .fetch_all(pool)
-            .await?
-    };
-    Ok(rows.into_iter().map(stored_from_row).collect())
-}
 
 fn stored_from_row(row: MessageRow) -> StoredMessage {
     StoredMessage {

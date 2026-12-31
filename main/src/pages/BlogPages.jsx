@@ -5,7 +5,7 @@ import "highlight.js/styles/atom-one-dark.css";
 import "../subapps/blog/blog.css";
 import { renderPostBody } from "../subapps/blog/renderPost.js";
 import { findPost, postPath, posts } from "../subapps/blog/posts.js";
-import { asPosts, useEntries } from "../lib/siteEntries";
+import { asPosts, useEntries, useEntry } from "../lib/siteEntries";
 
 function formatDate(value) {
   return String(value || "").slice(0, 10);
@@ -50,14 +50,10 @@ export function BlogIndexPage() {
 export function BlogPostPage() {
   const params = useParams();
   const splat = params["*"] || "";
-  const { items: articleEntries, loaded } = useEntries("article");
-  const published = asPosts(articleEntries);
-  const post = useMemo(() => {
-    const fromFile = findPost(splat);
-    if (fromFile) return fromFile;
-    const slug = decodeURIComponent(splat || "").split("/").filter(Boolean).at(-1) || "";
-    return published.find((item) => item.slug === slug.replace(/\.html$/, ""));
-  }, [published, splat]);
+  const fromFile = useMemo(() => findPost(splat), [splat]);
+  const slug = splat.split("/").filter(Boolean).at(-1)?.replace(/\.html$/, "");
+  const { item, loaded } = useEntry("article", fromFile ? null : slug);
+  const post = useMemo(() => fromFile || (item && asPosts([item])[0]), [fromFile, item]);
   const articleRef = useRef(null);
   const html = useMemo(() => (post ? renderPostBody(post.body) : ""), [post]);
 

@@ -1,44 +1,68 @@
 import { useEffect, useState } from "react";
 
-export async function loadEntries(kind) {
+async function readContent(url, signal) {
   try {
-    const response = await fetch(`/api/content/${encodeURIComponent(kind)}`);
-    if (!response.ok) return [];
-    const data = await response.json();
-    return Array.isArray(data.items) ? data.items : [];
+    const response = await fetch(url, { signal });
+    if (response.ok) return await response.json();
   } catch {
-    return [];
+    // 离线或切换栏目时仍可展示静态内容。
   }
+  return null;
 }
 
-export function useEntries(kind) {
+export async function loadEntries(kind, signal) {
+  const view = kind === "article" || kind === "journal" ? "?view=summary" : "";
+  const data = await readContent(`/api/content/${encodeURIComponent(kind)}${view}`, signal);
+  return Array.isArray(data?.items) ? data.items : [];
+}
+
+export function useEntries(kind, active = true) {
   const [state, setState] = useState({ items: [], loaded: false });
   useEffect(() => {
-    let active = true;
-    const load = () => {
-      loadEntries(kind).then((next) => {
-        if (active) setState({ items: next, loaded: true });
+    if (!active) return;
+    let pending;
+    const load = (event) => {
+      if (event?.detail?.kind && event.detail.kind !== kind) return;
+      pending?.abort();
+      const controller = new AbortController();
+      pending = controller;
+      loadEntries(kind, controller.signal).then((items) => {
+        if (!controller.signal.aborted) setState({ items, loaded: true });
       });
     };
     load();
     window.addEventListener("site-entries-changed", load);
     return () => {
-      active = false;
+      pending?.abort();
       window.removeEventListener("site-entries-changed", load);
     };
-  }, [kind]);
+  }, [kind, active]);
   return state;
 }
 
+export async function loadEntry(kind, id, signal) {
+  if (!/^[1-9]\d*$/.test(id)) return null;
+  const data = await readContent(`/api/content/${encodeURIComponent(kind)}/${id}`, signal);
+  return data?.item ?? null;
+}
+
+export function useEntry(kind, id) {
+  const [state, setState] = useState(null);
+  useEffect(() => {
+    if (!id) return;
+    const controller = new AbortController();
+    loadEntry(kind, id, controller.signal).then((item) => {
+      if (!controller.signal.aborted) setState({ kind, id, item });
+    });
+    return () => controller.abort();
+  }, [kind, id]);
+  const current = state?.kind === kind && state.id === id;
+  return { item: current ? state.item : null, loaded: !id || current };
+}
+
 export async function loadRecentEntries() {
-  try {
-    const response = await fetch("/api/content");
-    if (!response.ok) return [];
-    const data = await response.json();
-    return Array.isArray(data.items) ? data.items : [];
-  } catch {
-    return [];
-  }
+  const data = await readContent("/api/content?view=summary");
+  return Array.isArray(data?.items) ? data.items : [];
 }
 
 const UPDATE_LINKS = {
@@ -58,7 +82,7 @@ export function asConsoleUpdates(entries) {
       href: () => "/",
       action: "去看看",
     };
-    const text = String(entry.body || "")
+    const text = String(entry.excerpt ?? entry.body ?? "")
       .replace(/\s+/g, " ")
       .trim();
     return {
@@ -73,8 +97,8 @@ export function asConsoleUpdates(entries) {
   });
 }
 
-export function notifyEntriesChanged() {
-  window.dispatchEvent(new Event("site-entries-changed"));
+export function notifyEntriesChanged(kind) {
+  window.dispatchEvent(new CustomEvent("site-entries-changed", { detail: { kind } }));
 }
 
 function escapeHtml(value) {
@@ -149,7 +173,7 @@ export function asPosts(entries) {
     title: entry.title,
     date: String(entry.createdAt || "").slice(0, 10),
     cover: entry.imageUrl,
-    description: String(entry.body || "").replace(/\s+/g, " ").slice(0, 120),
+    description: entry.excerpt ?? String(entry.body || "").replace(/\s+/g, " ").slice(0, 120),
     categories: [],
     tags: [],
     body: entry.body,
@@ -158,8 +182,8 @@ export function asPosts(entries) {
 
 export function asJournal(entries) {
   return entries.map((entry) => {
-    const words = [...String(entry.body || "")].filter((ch) => !/\s/.test(ch)).length;
-    const excerpt = String(entry.body || "").slice(0, 80);
+    const words = entry.words ?? [...String(entry.body || "")].filter((ch) => !/\s/.test(ch)).length;
+    const excerpt = entry.excerpt ?? String(entry.body || "").slice(0, 80);
     return {
       id: entry.id,
       slug: String(entry.id),
@@ -171,8 +195,8 @@ export function asJournal(entries) {
       words: String(words),
       reads: "0",
       minutes: String(Math.max(1, Math.ceil(words / 400))),
-      bodyHtmlZh: bodyHtml(entry.body, entry.imageUrl),
-      bodyHtmlEn: bodyHtml(entry.body, entry.imageUrl),
+      bodyHtmlZh: entry.body == null ? "" : bodyHtml(entry.body, entry.imageUrl),
+      bodyHtmlEn: entry.body == null ? "" : bodyHtml(entry.body, entry.imageUrl),
     };
   });
 }

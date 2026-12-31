@@ -244,50 +244,62 @@ const AppConsolePage = () => {
     setAuth((current) => current ?? { loggedIn: false });
   }, []);
 
-  const refreshSignals = useCallback(async () => {
-    const [healthResult, statsResult, ownerStatusResult, ownerEmailsResult, deployResult] =
-      await Promise.allSettled([
-        fetchWithin("/api/v1/health", { headers: { Accept: "application/json" } }, 3000).then(
-          readJson,
-        ),
-        fetchWithin("/api/chat/stats?days=14", { headers: { Accept: "application/json" } }, 3000).then(
-          readJson,
-        ),
-        fetchWithin(
-          "/api/owner/status",
-          { credentials: "include", headers: { Accept: "application/json" } },
-          8000,
-        ).then(readJson),
-        fetchWithin(
-          "/api/owner/emails",
-          { credentials: "include", headers: { Accept: "application/json" } },
-          8000,
-        ).then(readJson),
-        fetchWithin(
-          "/api/client/deploy-status",
-          { headers: { Accept: "application/json" } },
-          6000,
-        ).then(readJson),
-      ]);
-    if (healthResult.status === "fulfilled") setHealth(healthResult.value);
-    if (statsResult.status === "fulfilled") setStats(statsResult.value);
-    if (ownerStatusResult.status === "fulfilled") setOwnerStatus(ownerStatusResult.value);
-    if (ownerEmailsResult.status === "fulfilled") setOwnerEmails(ownerEmailsResult.value);
-    if (deployResult.status === "fulfilled") setDeploy(deployResult.value);
+  const loggedIn = Boolean(auth?.loggedIn);
+  const statusRequest = useRef(0);
+  const statusPending = useRef(false);
+  const refreshOwnerStatus = useCallback(async () => {
+    const request = ++statusRequest.current;
+    statusPending.current = true;
+    try {
+      const data = await fetchWithin(
+        "/api/owner/status",
+        { credentials: "include", headers: { Accept: "application/json" } },
+        8000,
+      ).then(readJson);
+      if (request === statusRequest.current) setOwnerStatus(data);
+    } catch {
+      // 刷新失败保留上次状态，不把已完成的发布或保存报成失败。
+    } finally {
+      if (request === statusRequest.current) statusPending.current = false;
+    }
   }, []);
-
-  const loadConsole = useCallback(async () => {
-    setError("");
-    const session = readSession();
-    const signals = refreshSignals();
-    await session;
-    await signals;
-  }, [readSession, refreshSignals]);
 
   useEffect(() => {
     readSession();
-    refreshSignals();
-  }, [readSession, refreshSignals]);
+  }, [readSession]);
+
+  useEffect(() => {
+    if (!loggedIn) return;
+    let active = true;
+    refreshOwnerStatus();
+    for (const [url, timeout, update] of [
+      ["/api/v1/health", 3000, setHealth],
+      ["/api/chat/stats?days=14", 3000, setStats],
+      ["/api/client/deploy-status", 6000, setDeploy],
+    ]) {
+      fetchWithin(url, { headers: { Accept: "application/json" } }, timeout)
+        .then(readJson)
+        .then((data) => { if (active) update(data); })
+        .catch(() => {});
+    }
+    return () => {
+      active = false;
+      statusRequest.current += 1;
+    };
+  }, [loggedIn, refreshOwnerStatus]);
+
+  useEffect(() => {
+    if (!loggedIn || activeScreen !== "emails") return;
+    let active = true;
+    fetchWithin(
+      "/api/owner/emails",
+      { credentials: "include", headers: { Accept: "application/json" } },
+      8000,
+    ).then(readJson)
+      .then((data) => { if (active) setOwnerEmails(data); })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [loggedIn, activeScreen]);
 
   const activeMeta = screenMap[activeScreen] || screenMap.home;
   const ownerLabel = getOwnerSessionLabel(auth);
@@ -331,6 +343,7 @@ const AppConsolePage = () => {
   const [musicNotice, setMusicNotice] = useState("");
 
   useEffect(() => {
+    if (!loggedIn) return;
     let cancelled = false;
     fetchMusicConfig()
       .then((data) => {
@@ -342,7 +355,7 @@ const AppConsolePage = () => {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [loggedIn]);
 
   const [analyticsInput, setAnalyticsInput] = useState("");
   const [analyticsUrl, setAnalyticsUrl] = useState("");
@@ -350,6 +363,7 @@ const AppConsolePage = () => {
   const [analyticsNotice, setAnalyticsNotice] = useState("");
 
   useEffect(() => {
+    if (!loggedIn) return;
     let cancelled = false;
     fetchAnalyticsConfig()
       .then((data) => {
@@ -361,7 +375,7 @@ const AppConsolePage = () => {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [loggedIn]);
 
   const handleAnalyticsSave = async () => {
     setAnalyticsBusy(true);
@@ -414,8 +428,7 @@ const AppConsolePage = () => {
     setDeleteNotice("");
     try {
       await deleteOwnerEntry(id, deleteKind);
-      notifyEntriesChanged();
-      await loadConsole();
+      notifyEntriesChanged(deleteKind);
       setDeleteId("");
       setDeleteNotice(`已删除 ${deleteKind} ID ${id}。`);
     } catch (e) {
@@ -479,7 +492,6 @@ const AppConsolePage = () => {
       }
       setAuth(result.data);
       setLoginPassword("");
-      await loadConsole();
     } catch (e) {
       setLoginError(e.message || "登录失败，请稍后再试");
     } finally {
@@ -495,6 +507,7 @@ const AppConsolePage = () => {
     } catch {
       // 接口失败也清掉本地会话，避免停在已登录界面。
     } finally {
+      setActiveScreen("home");
       setAuth({ loggedIn: false });
       setOwnerStatus(null);
       setOwnerEmails(null);
@@ -507,7 +520,7 @@ const AppConsolePage = () => {
   const saveArticleDraft = async ({ title, body, toastMessage }) => {
     setSaveBusy(true);
     try {
-      await createOwnerDraft({
+      const { item } = await createOwnerDraft({
         kind: "article",
         title,
         body,
@@ -515,7 +528,15 @@ const AppConsolePage = () => {
         status: "draft",
       });
       flash(toastMessage);
-      await loadConsole();
+      if (!item?.id || !ownerStatus || statusPending.current) {
+        await refreshOwnerStatus();
+      } else {
+        setOwnerStatus((current) => {
+          if (!current) return current;
+          const items = [item, ...(current.drafts?.items || [])].slice(0, 20);
+          return { ...current, drafts: { items, total: items.length } };
+        });
+      }
     } catch (e) {
       setError(e.message || "草稿保存失败");
     } finally {
@@ -566,8 +587,8 @@ const AppConsolePage = () => {
             }
           : null,
       );
-      notifyEntriesChanged();
-      await loadConsole();
+      notifyEntriesChanged(articleKind === "建站记录" ? "journal" : "article");
+      if (draftId && articleKind !== "建站记录") await refreshOwnerStatus();
     } catch (e) {
       const message = e.message || "文章发布失败";
       setError(message);
@@ -626,7 +647,6 @@ const AppConsolePage = () => {
         ...current,
       ]);
       flash(`图片已上传到真实后端：${item.url || file.name}`);
-      await loadConsole();
     } catch (e) {
       setError(e.message || "图片上传失败");
     } finally {
@@ -698,8 +718,7 @@ const AppConsolePage = () => {
         `图片地址已写入数据库 ${item.path || ""}`.trim(),
         albumId ? { to: `/gallery/${albumId}`, label: "查看线上相册" } : null,
       );
-      notifyEntriesChanged();
-      await loadConsole();
+      notifyEntriesChanged("gallery");
     } catch (e) {
       setError(e.message || "相册发布失败");
     } finally {
@@ -725,8 +744,7 @@ const AppConsolePage = () => {
       const data = await publishOwnerMoment({ year, date, type, content });
       const item = data.item || {};
       flash(`碎语已写入数据库 ${item.path || ""}`.trim(), { to: "/glimmer", label: "查看线上碎语" });
-      notifyEntriesChanged();
-      await loadConsole();
+      notifyEntriesChanged("moment");
     } catch (e) {
       setError(e.message || "碎语发布失败");
     } finally {
@@ -784,7 +802,7 @@ const AppConsolePage = () => {
           ? { href: item.pullRequestURL, label: "查看友链 PR" }
           : { to: "/friends", label: "查看朋友页" },
       );
-      await loadConsole();
+      notifyEntriesChanged("friend");
     } catch (e) {
       setError(e.message || "友链发布失败");
     } finally {
@@ -801,8 +819,8 @@ const AppConsolePage = () => {
     setError("");
     try {
       const data = await approveOwnerFriend(item.id);
-      notifyEntriesChanged();
-      await loadConsole();
+      notifyEntriesChanged("friend");
+      await refreshOwnerStatus();
       const name = data.item?.name || "友链";
       flash(
         data.duplicate
@@ -826,7 +844,15 @@ const AppConsolePage = () => {
     setError("");
     try {
       await markOwnerNotificationRead(item.id);
-      await loadConsole();
+      if (liveNotifications.length >= 30 || statusPending.current) {
+        await refreshOwnerStatus();
+      } else {
+        setOwnerStatus((current) => {
+          if (!current?.notifications?.items) return current;
+          const items = current.notifications.items.filter((entry) => entry.id !== item.id);
+          return { ...current, notifications: { ...current.notifications, items, total: items.length } };
+        });
+      }
       flash("已从站长收件箱移除这条未读提醒，公开留言内容不会被隐藏。");
     } catch (e) {
       setError(e.message || "标记已读失败");
@@ -941,10 +967,18 @@ const AppConsolePage = () => {
     setAnswerSaveBusy(true);
     setError("");
     try {
-      await createOwnerFixedAnswer({ question, answer });
+      const { item } = await createOwnerFixedAnswer({ question, answer });
       setManualAnswer("");
       setAnswerToast("已同步到后端固定答案库，网站 AI 会优先命中这条回复。");
-      await loadConsole();
+      if (!item?.id || !ownerStatus || statusPending.current) {
+        await refreshOwnerStatus();
+      } else {
+        setOwnerStatus((current) => {
+          if (!current) return current;
+          const rest = (current.ai?.fixedAnswers || []).filter((entry) => entry.id !== item.id);
+          return { ...current, ai: { ...current.ai, fixedAnswers: [item, ...rest].slice(0, 50) } };
+        });
+      }
     } catch (e) {
       setAnswerToast(e.message || "固定答案保存失败。");
     } finally {
@@ -1648,7 +1682,7 @@ const AppConsolePage = () => {
                 <pre>{mobileDraft.body}</pre>
               </aside>
             </div>
-            <ArticleLibrary />
+            <ArticleLibrary active={activeScreen === "article"} />
           </section>
 
           <section className={`owner-screen ${activeScreen === "drafts" ? "active" : ""}`}>
@@ -1821,7 +1855,7 @@ const AppConsolePage = () => {
                 </p>
               </aside>
             </div>
-            <GalleryLibrary />
+            <GalleryLibrary active={activeScreen === "gallery"} />
           </section>
 
           <section className={`owner-screen ${activeScreen === "moments" ? "active" : ""}`}>
@@ -1886,19 +1920,19 @@ const AppConsolePage = () => {
                 <p>发布后会写入首页右上角导航进入的“碎语”页面。</p>
               </aside>
             </div>
-            <MomentLibrary />
+            <MomentLibrary active={activeScreen === "moments"} />
           </section>
 
           <section className={`owner-screen ${activeScreen === "about" ? "active" : ""}`}>
-            <AboutPanel />
+            <AboutPanel active={activeScreen === "about"} />
           </section>
 
           <section className={`owner-screen ${activeScreen === "bili" ? "active" : ""}`}>
-            <BiliPanel />
+            <BiliPanel active={activeScreen === "bili"} />
           </section>
 
           <section className={`owner-screen ${activeScreen === "projects" ? "active" : ""}`}>
-            <ProjectPanel />
+            <ProjectPanel active={activeScreen === "projects"} />
           </section>
 
           <section className={`owner-screen ${activeScreen === "friend" ? "active" : ""}`}>
@@ -1995,7 +2029,7 @@ const AppConsolePage = () => {
                 <p>{friendUrl || "https://www.miku.coffee"}</p>
               </aside>
             </div>
-            <FriendLibrary />
+            <FriendLibrary active={activeScreen === "friend"} />
           </section>
 
           <section className={`owner-screen ${activeScreen === "inbox" ? "active" : ""}`}>

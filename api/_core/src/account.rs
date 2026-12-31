@@ -88,15 +88,17 @@ pub async fn ensure_owner(pool: &PgPool, email: &str) -> Result<OwnerSeed, sqlx:
     if email.is_empty() {
         return Ok(OwnerSeed::Ready);
     }
-    let existing: Option<i64> = sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
+    let existing: Option<bool> = sqlx::query_scalar("SELECT is_owner FROM users WHERE email = $1")
         .bind(&email)
         .fetch_optional(pool)
         .await?;
-    if let Some(id) = existing {
-        sqlx::query("UPDATE users SET is_owner = true WHERE id = $1")
-            .bind(id)
-            .execute(pool)
-            .await?;
+    if let Some(owner) = existing {
+        if !owner {
+            sqlx::query("UPDATE users SET is_owner = true WHERE email = $1 AND NOT is_owner")
+                .bind(&email)
+                .execute(pool)
+                .await?;
+        }
         return Ok(OwnerSeed::Ready);
     }
     let password = std::env::var("AUTH_OWNER_PASSWORD").unwrap_or_default();
@@ -107,12 +109,19 @@ pub async fn ensure_owner(pool: &PgPool, email: &str) -> Result<OwnerSeed, sqlx:
     }
     let hash = bcrypt::hash(password, bcrypt::DEFAULT_COST)
         .map_err(|error| sqlx::Error::Protocol(format!("owner password hash failed: {error}")))?;
-    sqlx::query("INSERT INTO users (email, password_hash, is_owner) VALUES ($1, $2, true)")
-        .bind(email)
-        .bind(hash)
-        .execute(pool)
-        .await?;
-    Ok(OwnerSeed::Created)
+    let inserted = sqlx::query(
+        "INSERT INTO users (email, password_hash, is_owner) VALUES ($1, $2, true)
+        ON CONFLICT (email) DO NOTHING",
+    )
+    .bind(email)
+    .bind(hash)
+    .execute(pool)
+    .await?;
+    Ok(if inserted.rows_affected() == 1 {
+        OwnerSeed::Created
+    } else {
+        OwnerSeed::Ready
+    })
 }
 
 #[cfg(test)]
