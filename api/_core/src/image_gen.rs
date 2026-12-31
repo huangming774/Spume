@@ -495,9 +495,7 @@ async fn request_cloudflare_model(
     if !(200..300).contains(&raw.status) {
         log_provider("cloudflare", raw.status, &raw.body);
         return Err(ImageGenError::ProviderDetail(provider_detail(
-            model,
-            raw.status,
-            &raw.body,
+            model, raw.status, &raw.body,
         )));
     }
     let bytes = cloudflare_image(&raw.content_type, &raw.bytes).ok_or_else(|| {
